@@ -1,0 +1,176 @@
+//! Safe file writes: check nothing changed since the preview, back up, write
+//! atomically, and undo from the last backup.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::ctx::Ctx;
+use crate::detect;
+
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub file: PathBuf,
+    /// None when the file does not exist yet.
+    pub before: Option<String>,
+    pub after: String,
+}
+
+impl Change {
+    pub fn is_noop(&self) -> bool {
+        self.before.as_deref() == Some(self.after.as_str())
+    }
+
+    /// Unified diff, with the `mask` strings hidden.
+    pub fn diff(&self, ctx: &Ctx, mask: &[String]) -> String {
+        let name = ctx.tilde(&self.file);
+        let before = self.before.as_deref().unwrap_or("");
+        let old_name = if self.before.is_some() { name.clone() } else { "/dev/null".into() };
+        let d = similar::TextDiff::from_lines(before, self.after.as_str());
+        let text = d.unified_diff().context_radius(2).header(&old_name, &name).to_string();
+        mask_text(text, mask)
+    }
+}
+
+pub fn mask_text(mut s: String, mask: &[String]) -> String {
+    let mut m: Vec<&String> = mask.iter().filter(|m| m.len() >= 4).collect();
+    m.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    for x in m {
+        s = s.replace(x.as_str(), &detect::mask(x));
+    }
+    s
+}
+
+pub fn read_opt(p: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(p) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("could not read {}", p.display())),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    original: PathBuf,
+    /// None when 8control created the file.
+    backup: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    entries: Vec<Entry>,
+}
+
+/// Write the changes. Returns the backup folder, or None when nothing changed.
+pub fn apply(ctx: &Ctx, changes: &[Change]) -> Result<Option<PathBuf>> {
+    let changes: Vec<&Change> = changes.iter().filter(|c| !c.is_noop()).collect();
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    for c in &changes {
+        if read_opt(&c.file)? != c.before {
+            bail!(
+                "{} changed on disk after the preview, so nothing was written. Run the command again.",
+                ctx.tilde(&c.file)
+            );
+        }
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let dir = ctx.backups_dir().join(stamp);
+    fs::create_dir_all(&dir)?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    let mut entries = Vec::new();
+    for (i, c) in changes.iter().enumerate() {
+        let backup = match &c.before {
+            Some(b) => {
+                let fname = c.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let p = dir.join(format!("{i}-{fname}"));
+                write_new(&p, b, 0o600)?;
+                Some(p)
+            }
+            None => None,
+        };
+        entries.push(Entry { original: c.file.clone(), backup });
+    }
+    write_new(&dir.join("manifest.json"), &serde_json::to_string_pretty(&Manifest { entries })?, 0o600)?;
+    for c in &changes {
+        atomic_write(&c.file, &c.after)?;
+    }
+    Ok(Some(dir))
+}
+
+fn write_new(p: &Path, content: &str, mode: u32) -> Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(p)?;
+    f.write_all(content.as_bytes())?;
+    Ok(())
+}
+
+/// Replace a file in one step. Symlinks (dotfile managers) are followed, so the
+/// link stays and its target is updated.
+pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    let real = if path.is_symlink() { fs::canonicalize(path)? } else { path.to_path_buf() };
+    let parent = real.parent().context("file has no parent folder")?;
+    fs::create_dir_all(parent)?;
+    let fname = real.file_name().context("no file name")?.to_string_lossy().into_owned();
+    let perms = fs::metadata(&real).ok().map(|m| m.permissions());
+    let tmp = parent.join(format!(".{fname}.8control-tmp"));
+    {
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    let mode = match perms {
+        Some(p) => p,
+        // New .env files hold secrets: owner only. Others get the usual mode.
+        None if fname.starts_with(".env") => fs::Permissions::from_mode(0o600),
+        None => fs::Permissions::from_mode(0o644),
+    };
+    fs::set_permissions(&tmp, mode)?;
+    fs::rename(&tmp, &real).with_context(|| format!("could not write {}", real.display()))?;
+    Ok(())
+}
+
+/// The newest backup that has not been undone yet.
+fn latest_backup(ctx: &Ctx) -> Result<Option<PathBuf>> {
+    let dir = ctx.backups_dir();
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir() && !p.to_string_lossy().ends_with(".undone"))
+        .collect();
+    dirs.sort();
+    Ok(dirs.pop())
+}
+
+/// Files the next `undo` would restore (and whether each will be deleted).
+pub fn undo_preview(ctx: &Ctx) -> Result<Option<(PathBuf, Vec<(PathBuf, bool)>)>> {
+    let Some(dir) = latest_backup(ctx)? else { return Ok(None) };
+    let m: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
+    Ok(Some((dir, m.entries.into_iter().map(|e| (e.original, e.backup.is_none())).collect())))
+}
+
+/// Put back the files from the newest backup. Files 8control created are removed.
+pub fn undo(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let Some(dir) = latest_backup(ctx)? else { bail!("There is nothing to undo.") };
+    let m: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
+    let mut done = Vec::new();
+    for e in m.entries {
+        match &e.backup {
+            Some(b) => atomic_write(&e.original, &fs::read_to_string(b)?)?,
+            None => match fs::remove_file(&e.original) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {}
+            },
+        }
+        done.push(e.original);
+    }
+    let mut undone = dir.clone().into_os_string();
+    undone.push(".undone");
+    fs::rename(&dir, undone)?;
+    Ok(done)
+}

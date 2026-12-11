@@ -1,0 +1,128 @@
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+use crate::detect;
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum Source {
+    /// `env` in a Claude Code settings.json
+    ClaudeSettings,
+    /// MCP server in `~/.claude.json` (user or local scope)
+    ClaudeMcp,
+    /// MCP server in a project's `.mcp.json`
+    ProjectMcp,
+    /// MCP server in Claude Desktop's config
+    DesktopMcp,
+    Shell,
+    Dotenv,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::ClaudeSettings => "settings",
+            Source::ClaudeMcp => "mcp",
+            Source::ProjectMcp => "project-mcp",
+            Source::DesktopMcp => "desktop",
+            Source::Shell => "shell",
+            Source::Dotenv => "dotenv",
+        }
+    }
+    pub fn is_mcp(self) -> bool {
+        matches!(self, Source::ClaudeMcp | Source::ProjectMcp | Source::DesktopMcp)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum LineStyle {
+    Shell,
+    Dotenv,
+}
+
+/// The place in a file where variables are stored.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "format", rename_all = "kebab-case")]
+pub enum Target {
+    /// A JSON object reached through `path` (for example `["env"]` or
+    /// `["mcpServers", "github", "env"]`).
+    Json { file: PathBuf, path: Vec<String> },
+    /// `NAME=value` lines.
+    Lines { file: PathBuf, style: LineStyle },
+}
+
+impl Target {
+    pub fn file(&self) -> &Path {
+        match self {
+            Target::Json { file, .. } | Target::Lines { file, .. } => file,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Location {
+    /// Short id used by `--target`, such as `settings`, `mcp:github` or
+    /// `dotenv:.env@~/code/app`.
+    pub id: String,
+    pub source: Source,
+    /// Project folder, or None for user-level places.
+    pub scope: Option<PathBuf>,
+    pub server: Option<String>,
+    pub target: Target,
+}
+
+impl Location {
+    /// Does a `--target` spec name this location? Specs without `@scope` match
+    /// user-level places and places in the current project.
+    pub fn matches(&self, spec: &str, cwd: &Path) -> bool {
+        if spec == self.id {
+            return true;
+        }
+        let base = match &self.scope {
+            Some(_) => self.id.rsplit_once('@').map_or(self.id.as_str(), |(b, _)| b),
+            None => self.id.as_str(),
+        };
+        if !self.scope.as_deref().is_none_or(|s| s == cwd) {
+            return false;
+        }
+        spec == base
+            || (spec == "shell" && base == "shell:.zshrc")
+            || (spec == "dotenv" && base == "dotenv:.env")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
+pub enum Value {
+    Plain(String),
+    /// Stored in the macOS Keychain, under service `8control` and the var's name.
+    Keychain,
+    /// Refers to other variables, such as `${HOME}/bin` (kept as written).
+    Expansion(String),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: Value,
+    /// Name or value looks like a credential.
+    pub secret: bool,
+    #[serde(rename = "location")]
+    pub loc: Location,
+}
+
+impl EnvVar {
+    pub fn plaintext_secret(&self) -> bool {
+        self.secret && matches!(self.value, Value::Plain(_))
+    }
+
+    pub fn display(&self, reveal: bool) -> String {
+        match &self.value {
+            Value::Keychain => "[keychain]".into(),
+            Value::Expansion(raw) => raw.clone(),
+            Value::Plain(v) if self.secret && !reveal => detect::mask(v),
+            Value::Plain(v) => v.clone(),
+        }
+    }
+}

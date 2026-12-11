@@ -1,0 +1,307 @@
+//! Operations build a `Plan` (file edits plus Keychain steps) without touching
+//! anything. The caller shows `preview()`, then calls `apply()`.
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value as J;
+use std::path::{Path, PathBuf};
+
+use crate::ctx::Ctx;
+use crate::discover::Inventory;
+use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
+use crate::write::{self, Change};
+use crate::{detect, jsonfile, keychain, lines, mcp};
+
+#[derive(Default, Debug)]
+pub struct Plan {
+    pub changes: Vec<Change>,
+    pub kc_set: Vec<(String, String)>,
+    pub kc_delete: Vec<String>,
+    /// Values hidden in the preview.
+    pub sensitive: Vec<String>,
+    pub summary: Vec<String>,
+    /// (location id, name) of Keychain-backed vars this plan removes.
+    released: Vec<(String, String)>,
+}
+
+impl Plan {
+    fn edit(&mut self, file: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+        let idx = match self.changes.iter().position(|c| c.file == file) {
+            Some(i) => i,
+            None => {
+                let before = write::read_opt(file)?;
+                let after = before.clone().unwrap_or_default();
+                self.changes.push(Change { file: file.into(), before, after });
+                self.changes.len() - 1
+            }
+        };
+        let new = f(&self.changes[idx].after)?;
+        self.changes[idx].after = new;
+        Ok(())
+    }
+
+    fn edit_json(&mut self, file: &Path, f: impl FnOnce(&mut J) -> Result<()>) -> Result<()> {
+        self.edit(file, |s| {
+            let mut v: J = if s.trim().is_empty() {
+                J::Object(Default::default())
+            } else {
+                serde_json::from_str(s).with_context(|| format!("{} is not valid JSON", file.display()))?
+            };
+            f(&mut v)?;
+            Ok(jsonfile::render(&v, s))
+        })
+    }
+
+    fn hide(&mut self, name: &str, value: &str) {
+        if detect::looks_secret(name, value) {
+            self.sensitive.push(value.into());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kc_set.is_empty() && self.kc_delete.is_empty() && self.changes.iter().all(Change::is_noop)
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.changes.iter().filter(|c| !c.is_noop()).map(|c| c.file.as_path())
+    }
+
+    /// What will happen, with secrets masked.
+    pub fn preview(&self, ctx: &Ctx) -> String {
+        let mut out = String::new();
+        for s in &self.summary {
+            out += &format!("• {s}\n");
+        }
+        for c in self.changes.iter().filter(|c| !c.is_noop()) {
+            out.push('\n');
+            out += &c.diff(ctx, &self.sensitive);
+        }
+        let mut notes = Vec::new();
+        if self.files().any(|f| f == ctx.claude_json()) && claude_running() {
+            notes.push("Claude Code is running and rewrites ~/.claude.json; restart its sessions after this so the change is not overwritten.");
+        }
+        if self.files().any(|f| f.extension().is_some_and(|e| e == "json")) || !self.kc_set.is_empty() {
+            notes.push("Claude Code and Claude Desktop read these at startup: restart them to pick up the change.");
+        }
+        if self.files().any(|f| ctx.shell_files().iter().any(|s| s == f)) {
+            notes.push("Shell files are read when a shell starts: open a new terminal (and restart Claude Code from it).");
+        }
+        for n in notes {
+            out += &format!("\nNote: {n}");
+        }
+        out
+    }
+
+    /// Keychain writes first (so a value is stored before its plaintext is
+    /// removed), then files, then Keychain deletes.
+    pub fn apply(&self, ctx: &Ctx) -> Result<Option<PathBuf>> {
+        for (account, value) in &self.kc_set {
+            keychain::set(account, value)?;
+        }
+        let backup = write::apply(ctx, &self.changes)?;
+        for account in &self.kc_delete {
+            keychain::delete(account)?;
+        }
+        Ok(backup)
+    }
+}
+
+pub fn claude_running() -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-x", "claude"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn check_name(name: &str) -> Result<()> {
+    if !lines::valid_name(name) {
+        bail!("`{name}` is not a valid variable name (letters, digits and _, not starting with a digit)");
+    }
+    Ok(())
+}
+
+fn server_path(path: &[String]) -> Vec<String> {
+    path[..path.len() - 1].to_vec()
+}
+
+/// Add or update `name` at `loc`. `existing` is the value there now, if any.
+pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: Option<&Value>) -> Result<()> {
+    check_name(name)?;
+    plan.hide(name, value);
+    if let Some(Value::Plain(old)) = existing {
+        plan.hide(name, old);
+    }
+    if matches!(existing, Some(Value::Keychain)) {
+        if !plan.kc_set.iter().any(|(a, _)| a == name) {
+            plan.kc_set.push((name.into(), value.into()));
+            plan.summary.push(format!("update Keychain item {name} (used by every place that reads it)"));
+        }
+        return Ok(());
+    }
+    let verb = if existing.is_some() { "update" } else { "add" };
+    plan.summary.push(format!("{verb} {name} in {}", loc.id));
+    match &loc.target {
+        Target::Json { file, path } => plan.edit_json(file, |root| {
+            jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value));
+            Ok(())
+        }),
+        Target::Lines { file, style } => {
+            let style = *style;
+            // Shell lines that expand other variables are edited as written.
+            let rhs = if style == LineStyle::Shell && matches!(existing, Some(Value::Expansion(_))) {
+                value.to_string()
+            } else {
+                lines::quote(value, style)
+            };
+            plan.edit(file, |s| Ok(lines::set(s, style, name, &rhs)))
+        }
+    }
+}
+
+/// Remove a variable from its location.
+pub fn delete(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
+    plan.summary.push(format!("remove {} from {}", var.name, var.loc.id));
+    if let Value::Plain(v) = &var.value {
+        plan.hide(&var.name, v);
+    }
+    let name = var.name.as_str();
+    match (&var.loc.target, &var.value) {
+        (Target::Json { file, path }, Value::Keychain) => {
+            let sp = server_path(path);
+            plan.edit_json(file, |root| mcp::unwrap_key(jsonfile::obj_mut(root, &sp, false)?, name))?;
+            release_keychain(plan, inv, var);
+        }
+        (Target::Json { file, path }, _) => plan.edit_json(file, |root| {
+            jsonfile::obj_mut(root, path, false)?.shift_remove(name);
+            Ok(())
+        })?,
+        (Target::Lines { file, style }, v) => {
+            let style = *style;
+            plan.edit(file, |s| Ok(lines::delete(s, style, name)))?;
+            if *v == Value::Keychain {
+                release_keychain(plan, inv, var);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the Keychain item once nothing else reads it.
+fn release_keychain(plan: &mut Plan, inv: &Inventory, var: &EnvVar) {
+    plan.released.push((var.loc.id.clone(), var.name.clone()));
+    let still_used = inv
+        .named(&var.name)
+        .filter(|v| v.value == Value::Keychain)
+        .filter(|v| !plan.released.contains(&(v.loc.id.clone(), v.name.clone())))
+        .count();
+    if still_used == 0 {
+        plan.kc_delete.push(var.name.clone());
+        plan.summary.push(format!("delete Keychain item {}", var.name));
+    } else {
+        plan.summary.push(format!("keep Keychain item {} (still used in {still_used} other place(s))", var.name));
+    }
+}
+
+pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Result<()> {
+    check_name(new)?;
+    if var.value == Value::Keychain {
+        bail!("{} is in the Keychain; move it back with unsecure first, then rename it", var.name);
+    }
+    if inv.at(&var.loc.id, new).is_some() {
+        bail!("{new} already exists in {}", var.loc.id);
+    }
+    plan.summary.push(format!("rename {} to {new} in {}", var.name, var.loc.id));
+    let old = var.name.as_str();
+    match &var.loc.target {
+        Target::Json { file, path } => plan.edit_json(file, |root| {
+            let env = jsonfile::obj_mut(root, path, false)?;
+            *env = std::mem::take(env)
+                .into_iter()
+                .map(|(k, v)| if k == old { (new.to_string(), v) } else { (k, v) })
+                .collect();
+            Ok(())
+        }),
+        Target::Lines { file, style } => {
+            let style = *style;
+            plan.edit(file, |s| Ok(lines::rename(s, style, old, new)))
+        }
+    }
+}
+
+/// Move a plaintext value into the Keychain and point its location at it.
+pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
+    let Value::Plain(value) = &var.value else {
+        bail!("{} in {} is not a plaintext value", var.name, var.loc.id);
+    };
+    match var.loc.source {
+        Source::ClaudeSettings => bail!(
+            "Claude Code's settings.json `env` only accepts literal values, so it cannot read from the Keychain.\n\
+             Move it to your shell instead (Claude Code inherits it when started from a terminal):\n  \
+             8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
+             8control rm {n} --target {id}",
+            n = var.name,
+            id = var.loc.id
+        ),
+        Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the Keychain"),
+        _ => {}
+    }
+    if let Some(existing) = keychain::get(&var.name)?
+        && existing != *value
+    {
+        bail!(
+            "The Keychain already has a different value for {}. Update it first (8control set {} on a Keychain-backed place) or remove the old item.",
+            var.name,
+            var.name
+        );
+    }
+    plan.hide(&var.name, value);
+    plan.sensitive.push(value.clone());
+    if !plan.kc_set.iter().any(|(a, _)| *a == var.name) {
+        plan.kc_set.push((var.name.clone(), value.clone()));
+    }
+    plan.summary.push(format!("store {} in the Keychain (service {}, account {})", var.name, keychain::SERVICE, var.name));
+    let name = var.name.as_str();
+    match &var.loc.target {
+        Target::Lines { file, style } => {
+            plan.summary.push(format!("read it from the Keychain in {}", var.loc.id));
+            let style = *style;
+            plan.edit(file, |s| Ok(lines::set(s, style, name, &lines::keychain_rhs(name))))
+        }
+        Target::Json { file, path } => {
+            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the Keychain", var.loc.id));
+            let sp = server_path(path);
+            let exe = ctx.exe.clone();
+            plan.edit_json(file, |root| {
+                jsonfile::obj_mut(root, path, false)?.shift_remove(name);
+                mcp::wrap(jsonfile::obj_mut(root, &sp, false)?, &exe, name)
+            })
+        }
+    }
+}
+
+/// Put a Keychain-backed value back into its location as plaintext.
+pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
+    if var.value != Value::Keychain {
+        bail!("{} in {} is not stored in the Keychain", var.name, var.loc.id);
+    }
+    let value = keychain::get(&var.name)?.with_context(|| format!("the Keychain has no item for {}", var.name))?;
+    plan.sensitive.push(value.clone());
+    plan.summary.push(format!("write {} back as plaintext in {}", var.name, var.loc.id));
+    let name = var.name.as_str();
+    match &var.loc.target {
+        Target::Lines { file, style } => {
+            let style = *style;
+            let rhs = lines::quote(&value, style);
+            plan.edit(file, |s| Ok(lines::set(s, style, name, &rhs)))?;
+        }
+        Target::Json { file, path } => {
+            let sp = server_path(path);
+            plan.edit_json(file, |root| {
+                mcp::unwrap_key(jsonfile::obj_mut(root, &sp, false)?, name)?;
+                jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value.as_str()));
+                Ok(())
+            })?;
+        }
+    }
+    release_keychain(plan, inv, var);
+    Ok(())
+}
