@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ctx::Ctx;
 use crate::detect;
+use crate::envreg::{self, RegValue};
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -30,6 +31,29 @@ impl Change {
         let old_name = if self.before.is_some() { name.clone() } else { "/dev/null".into() };
         let d = similar::TextDiff::from_lines(before, self.after.as_str());
         let text = d.unified_diff().context_radius(2).header(&old_name, &name).to_string();
+        mask_text(text, mask)
+    }
+}
+
+/// A change to one Windows user environment variable. `before` is what the
+/// preview saw; None means the variable does not exist (before) or is deleted
+/// (after).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegChange {
+    pub name: String,
+    pub before: Option<RegValue>,
+    pub after: Option<RegValue>,
+}
+
+impl RegChange {
+    pub fn is_noop(&self) -> bool {
+        self.before == self.after
+    }
+
+    /// `user-env: NAME  old → new`, with the `mask` strings hidden.
+    pub fn line(&self, mask: &[String]) -> String {
+        let show = |v: &Option<RegValue>, none: &str| v.as_ref().map_or(none.to_string(), |v| v.data.clone());
+        let text = format!("user-env: {}  {} → {}", self.name, show(&self.before, "(none)"), show(&self.after, "(deleted)"));
         mask_text(text, mask)
     }
 }
@@ -61,13 +85,22 @@ struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     entries: Vec<Entry>,
+    /// Windows variables, with their values before the change.
+    #[serde(default)]
+    registry: Vec<RegChange>,
 }
 
 /// Write the changes. Returns the backup folder, or None when nothing changed.
-pub fn apply(ctx: &Ctx, changes: &[Change]) -> Result<Option<PathBuf>> {
+pub fn apply(ctx: &Ctx, changes: &[Change], reg: &[RegChange]) -> Result<Option<PathBuf>> {
     let changes: Vec<&Change> = changes.iter().filter(|c| !c.is_noop()).collect();
-    if changes.is_empty() {
+    let reg: Vec<RegChange> = reg.iter().filter(|c| !c.is_noop()).cloned().collect();
+    if changes.is_empty() && reg.is_empty() {
         return Ok(None);
+    }
+    for r in &reg {
+        if envreg::get(&ctx.registry, &r.name)? != r.before {
+            bail!("user-env: {} changed after the preview, so nothing was written. Run the command again.", r.name);
+        }
     }
     for c in &changes {
         if read_opt(&c.file)? != c.before {
@@ -94,9 +127,16 @@ pub fn apply(ctx: &Ctx, changes: &[Change]) -> Result<Option<PathBuf>> {
         };
         entries.push(Entry { original: c.file.clone(), backup });
     }
-    write_new(&dir.join("manifest.json"), &serde_json::to_string_pretty(&Manifest { entries })?, 0o600)?;
+    let manifest = Manifest { entries, registry: reg.clone() };
+    write_new(&dir.join("manifest.json"), &serde_json::to_string_pretty(&manifest)?, 0o600)?;
     for c in &changes {
         atomic_write(&c.file, &c.after)?;
+    }
+    for r in &reg {
+        envreg::put(&ctx.registry, &r.name, r.after.as_ref())?;
+    }
+    if !reg.is_empty() {
+        envreg::broadcast(&ctx.registry);
     }
     Ok(Some(dir))
 }
@@ -171,17 +211,28 @@ fn latest_backup(ctx: &Ctx) -> Result<Option<PathBuf>> {
 }
 
 /// Files the next `undo` would restore (and whether each will be deleted).
-/// A backup folder, and each file in it with whether undo deletes it.
-pub type UndoPreview = (PathBuf, Vec<(PathBuf, bool)>);
+/// What the next `undo` restores.
+pub struct UndoPreview {
+    pub dir: PathBuf,
+    /// Each file, and whether undo deletes it (8control created it).
+    pub files: Vec<(PathBuf, bool)>,
+    /// Windows user variables that get their old values back.
+    pub registry: Vec<String>,
+}
 
 pub fn undo_preview(ctx: &Ctx) -> Result<Option<UndoPreview>> {
     let Some(dir) = latest_backup(ctx)? else { return Ok(None) };
     let m: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
-    Ok(Some((dir, m.entries.into_iter().map(|e| (e.original, e.backup.is_none())).collect())))
+    Ok(Some(UndoPreview {
+        dir,
+        files: m.entries.into_iter().map(|e| (e.original, e.backup.is_none())).collect(),
+        registry: m.registry.into_iter().map(|r| r.name).collect(),
+    }))
 }
 
-/// Put back the files from the newest backup. Files 8control created are removed.
-pub fn undo(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+/// Put back the files and Windows variables from the newest backup. Files
+/// 8control created are removed. Returns the places restored.
+pub fn undo(ctx: &Ctx) -> Result<Vec<String>> {
     let Some(dir) = latest_backup(ctx)? else { bail!("There is nothing to undo.") };
     let m: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
     let mut done = Vec::new();
@@ -193,7 +244,14 @@ pub fn undo(ctx: &Ctx) -> Result<Vec<PathBuf>> {
                 _ => {}
             },
         }
-        done.push(e.original);
+        done.push(ctx.tilde(&e.original));
+    }
+    for r in m.registry.iter().rev() {
+        envreg::put(&ctx.registry, &r.name, r.before.as_ref())?;
+    }
+    if !m.registry.is_empty() {
+        envreg::broadcast(&ctx.registry);
+        done.push("user-env".into());
     }
     let mut undone = dir.clone().into_os_string();
     undone.push(".undone");

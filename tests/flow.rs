@@ -523,3 +523,149 @@ fn native_registry_reads_test_key() {
     let sys = envreg::read(&b, envreg::RegScope::System).unwrap();
     assert!(sys.iter().any(|(n, _)| n.eq_ignore_ascii_case("Path")), "{sys:?}");
 }
+
+fn reg_user(f: &Path) -> J {
+    read_json(f)["user"].clone()
+}
+
+#[test]
+fn registry_set_rename_delete_undo() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let original = fs::read_to_string(&f).unwrap();
+    apply(&h, |p, inv| {
+        let loc = &find(inv, "ROBLOX_KEY", "user-env").loc;
+        ops::set(p, loc, "BLENDER_PORT", "9876", None)
+    });
+    assert_eq!(reg_user(&f)["BLENDER_PORT"], json!({"data": "9876", "expand": false}));
+    let inv = apply(&h, |p, inv| {
+        ops::rename(p, inv, find(inv, "BLENDER_PORT", "user-env"), "BLENDER_MCP_PORT")?;
+        ops::delete(p, inv, find(inv, "My Var", "user-env"))
+    });
+    assert!(inv.at("user-env", "BLENDER_PORT").is_none());
+    assert_eq!(find(&inv, "BLENDER_MCP_PORT", "user-env").value, Value::Plain("9876".into()));
+    assert!(inv.at("user-env", "My Var").is_none());
+    // Undo the rename+delete, then the add.
+    let undone = write::undo(&h.ctx).unwrap();
+    assert!(undone.iter().any(|u| u == "user-env"), "{undone:?}");
+    write::undo(&h.ctx).unwrap();
+    assert_eq!(read_json(&f), serde_json::from_str::<J>(&original).unwrap());
+}
+
+#[test]
+fn reg_expand_type_and_text_survive_edit() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    apply(&h, |p, inv| {
+        let path = find(inv, "Path", "user-env");
+        ops::set(p, &path.loc, "Path", "%USERPROFILE%\\bin;C:\\x", Some(&path.value))?;
+        ops::set(p, &path.loc, "A", "%TEMP%\\x", None)?;
+        ops::set(p, &path.loc, "B", "plain", None)
+    });
+    let u = reg_user(&f);
+    assert_eq!(u["Path"], json!({"data": "%USERPROFILE%\\bin;C:\\x", "expand": true}));
+    assert_eq!(u["A"], json!({"data": "%TEMP%\\x", "expand": true}));
+    assert_eq!(u["B"], json!({"data": "plain", "expand": false}));
+}
+
+#[test]
+fn long_value_round_trips() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let long: String = (0..5000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    apply(&h, |p, inv| {
+        let v = find(inv, "My Var", "user-env");
+        ops::set(p, &v.loc, "My Var", &long, Some(&v.value))
+    });
+    assert_eq!(reg_user(&f)["My Var"]["data"].as_str().unwrap(), long);
+    write::undo(&h.ctx).unwrap();
+    assert_eq!(reg_user(&f)["My Var"]["data"], "1");
+}
+
+#[test]
+fn registry_changed_after_preview_aborts() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let v = find(&inv, "My Var", "user-env");
+    ops::set(&mut plan, &v.loc, "My Var", "2", Some(&v.value)).unwrap();
+    // Another program changes it in the meantime.
+    envreg::put(&h.ctx.registry, "My Var", Some(&envreg::RegValue { data: "other".into(), expand: false })).unwrap();
+    let before = fs::read_to_string(&f).unwrap();
+    let err = plan.apply(&h.ctx).unwrap_err();
+    assert!(err.to_string().contains("after the preview"), "{err}");
+    assert_eq!(fs::read_to_string(&f).unwrap(), before);
+}
+
+#[test]
+fn odd_registry_names_listed_and_editable() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    apply(&h, |p, inv| {
+        let v = find(inv, "My Var", "user-env");
+        ops::set(p, &v.loc, "My Var", "2", Some(&v.value))
+    });
+    assert_eq!(reg_user(&f)["My Var"]["data"], "2");
+    apply(&h, |p, inv| ops::delete(p, inv, find(inv, "My Var", "user-env")));
+    assert!(reg_user(&f).get("My Var").is_none());
+    // New names are still checked.
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let loc = &find(&inv, "Path", "user-env").loc;
+    assert!(ops::set(&mut plan, loc, "My Other", "x", None).is_err());
+}
+
+#[test]
+fn system_env_and_secure_refused() {
+    let mut h = home();
+    fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let sys = find(&inv, "ProgramFiles(x86)", "system-env");
+    let err = ops::set(&mut plan, &sys.loc, "ProgramFiles(x86)", "x", Some(&sys.value)).unwrap_err();
+    assert!(err.to_string().contains("needs admin"), "{err}");
+    assert!(ops::delete(&mut plan, &inv, sys).unwrap_err().to_string().contains("needs admin"));
+    let err = ops::secure(&mut plan, &h.ctx, find(&inv, "ROBLOX_KEY", "user-env")).unwrap_err();
+    assert!(err.to_string().contains("--into"), "{err}");
+    assert!(plan.is_empty());
+}
+
+#[test]
+fn preview_masks_registry_secret() {
+    let mut h = home();
+    fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let v = find(&inv, "ROBLOX_KEY", "user-env");
+    ops::set(&mut plan, &v.loc, "ROBLOX_KEY", "rbx-newnewnewnewnewnewnew", Some(&v.value)).unwrap();
+    let text = plan.preview(&h.ctx);
+    assert!(text.contains("user-env: ROBLOX_KEY"), "{text}");
+    assert!(!text.contains("rbx-abcdefghijklmnopqrstuv") && !text.contains("rbx-newnewnewnewnewnewnew"), "{text}");
+}
+
+/// Writes and undo against the real registry, under a throwaway key. Never
+/// broadcasts: only the real `Environment` key does.
+#[cfg(windows)]
+#[test]
+fn native_registry_write_round_trip() {
+    let mut h = home();
+    h.ctx.registry = envreg::Backend::Native { user_key: r"Software\8control-test\Write\Environment".into() };
+    let b = h.ctx.registry.clone();
+    envreg::put(&b, "Path", Some(&envreg::RegValue { data: r"%USERPROFILE%\bin".into(), expand: true })).unwrap();
+    let long: String = "x".repeat(3000);
+    apply(&h, |p, inv| {
+        let path = find(inv, "Path", "user-env");
+        ops::set(p, &path.loc, "Path", &format!(r"%USERPROFILE%\bin;C:\{long}"), Some(&path.value))?;
+        ops::set(p, &path.loc, "EIGHT_NEW", "v", None)
+    });
+    let got = envreg::get(&b, "Path").unwrap().unwrap();
+    assert!(got.expand && got.data.ends_with(&long) && got.data.starts_with("%USERPROFILE%"), "{got:?}");
+    assert_eq!(envreg::get(&b, "EIGHT_NEW").unwrap().unwrap().data, "v");
+    write::undo(&h.ctx).unwrap();
+    let back = envreg::get(&b, "Path").unwrap();
+    let gone = envreg::get(&b, "EIGHT_NEW").unwrap();
+    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\8control-test\Write", "/f"]).output();
+    assert_eq!(back, Some(envreg::RegValue { data: r"%USERPROFILE%\bin".into(), expand: true }));
+    assert_eq!(gone, None);
+}

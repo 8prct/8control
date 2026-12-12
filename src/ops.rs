@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use crate::ctx::Ctx;
 use crate::discover::Inventory;
 use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
-use crate::write::{self, Change};
+use crate::envreg::{self, Backend, RegValue};
+use crate::write::{self, Change, RegChange};
 use crate::platform::secrets::{self, STORE};
 use crate::{detect, jsonfile, lines, mcp, tomlfile};
 use toml_edit::DocumentMut;
@@ -21,6 +22,8 @@ pub struct Plan {
     /// Values hidden in the preview.
     pub sensitive: Vec<String>,
     pub summary: Vec<String>,
+    /// Windows user environment variables to change.
+    pub reg_changes: Vec<RegChange>,
     /// (location id, name) of Keychain-backed vars this plan removes.
     released: Vec<(String, String)>,
 }
@@ -61,6 +64,22 @@ impl Plan {
         })
     }
 
+    /// Change one Windows user variable. `f` gets the value it will have so
+    /// far in this plan (or the registry's, on first touch).
+    fn edit_reg(&mut self, b: &Backend, name: &str, f: impl FnOnce(Option<RegValue>) -> Option<RegValue>) -> Result<()> {
+        let idx = match self.reg_changes.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                let before = envreg::get(b, name)?;
+                self.reg_changes.push(RegChange { name: name.into(), after: before.clone(), before });
+                self.reg_changes.len() - 1
+            }
+        };
+        let cur = self.reg_changes[idx].after.clone();
+        self.reg_changes[idx].after = f(cur);
+        Ok(())
+    }
+
     fn hide(&mut self, name: &str, value: &str) {
         if detect::looks_secret(name, value) {
             self.sensitive.push(value.into());
@@ -68,7 +87,10 @@ impl Plan {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kc_set.is_empty() && self.kc_delete.is_empty() && self.changes.iter().all(Change::is_noop)
+        self.kc_set.is_empty()
+            && self.kc_delete.is_empty()
+            && self.changes.iter().all(Change::is_noop)
+            && self.reg_changes.iter().all(RegChange::is_noop)
     }
 
     pub fn files(&self) -> impl Iterator<Item = &Path> {
@@ -85,6 +107,13 @@ impl Plan {
             out.push('\n');
             out += &c.diff(ctx, &self.sensitive);
         }
+        let reg: Vec<&RegChange> = self.reg_changes.iter().filter(|c| !c.is_noop()).collect();
+        if !reg.is_empty() {
+            out.push('\n');
+            for c in &reg {
+                out += &format!("{}\n", c.line(&self.sensitive));
+            }
+        }
         let mut notes = Vec::new();
         if self.files().any(|f| f == ctx.claude_json()) && claude_running() {
             notes.push("Claude Code is running and rewrites ~/.claude.json; restart its sessions after this so the change is not overwritten.");
@@ -98,6 +127,9 @@ impl Plan {
         if self.files().any(|f| f == ctx.codex_config() || f.ends_with(".codex/config.toml")) {
             notes.push("Codex reads config.toml at startup: restart it to pick up the change.");
         }
+        if !reg.is_empty() {
+            notes.push("Apps started from now on see this; restart Claude Desktop, Roblox Studio, Blender or terminals that were already open.");
+        }
         for n in notes {
             out += &format!("\nNote: {n}");
         }
@@ -110,7 +142,7 @@ impl Plan {
         for (account, value) in &self.kc_set {
             secrets::set(account, value)?;
         }
-        let backup = write::apply(ctx, &self.changes)?;
+        let backup = write::apply(ctx, &self.changes, &self.reg_changes)?;
         for account in &self.kc_delete {
             secrets::delete(account)?;
         }
@@ -120,6 +152,14 @@ impl Plan {
 
 pub fn claude_running() -> bool {
     crate::platform::process_running("claude")
+}
+
+/// Writing system variables needs admin rights, which 8control never asks for.
+fn writable(loc: &Location) -> Result<()> {
+    if loc.source == Source::WinSystem {
+        bail!("changing system variables needs admin rights; edit them in System Properties > Environment Variables");
+    }
+    Ok(())
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -135,7 +175,11 @@ fn server_path(path: &[String]) -> Vec<String> {
 
 /// Add or update `name` at `loc`. `existing` is the value there now, if any.
 pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: Option<&Value>) -> Result<()> {
-    check_name(name)?;
+    writable(loc)?;
+    // Existing names are kept as they are, even unusual registry ones (`My Var`).
+    if existing.is_none() {
+        check_name(name)?;
+    }
     plan.hide(name, value);
     if let Some(Value::Plain(old)) = existing {
         plan.hide(name, old);
@@ -150,7 +194,11 @@ pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: O
     let verb = if existing.is_some() { "update" } else { "add" };
     plan.summary.push(format!("{verb} {name} in {}", loc.id));
     match &loc.target {
-        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
+        Target::Registry { backend, .. } => plan.edit_reg(backend, name, |cur| {
+            // Keep the value's type; a new one with %VAR% in it expands.
+            let expand = cur.map_or(value.contains('%'), |c| c.expand);
+            Some(RegValue { data: value.into(), expand })
+        }),
         Target::Json { file, path } => plan.edit_json(file, |root| {
             jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value));
             Ok(())
@@ -178,13 +226,14 @@ pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: O
 
 /// Remove a variable from its location.
 pub fn delete(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
+    writable(&var.loc)?;
     plan.summary.push(format!("remove {} from {}", var.name, var.loc.id));
     if let Value::Plain(v) = &var.value {
         plan.hide(&var.name, v);
     }
     let name = var.name.as_str();
     match (&var.loc.target, &var.value) {
-        (Target::Registry { .. }, _) => bail!("editing Windows variables is not supported yet"),
+        (Target::Registry { backend, .. }, _) => plan.edit_reg(backend, name, |_| None)?,
         (Target::Json { file, path }, Value::Keychain) => {
             let sp = server_path(path);
             plan.edit_json(file, |root| mcp::unwrap_key(jsonfile::obj_mut(root, &sp, false)?, name))?;
@@ -237,6 +286,7 @@ fn release_keychain(plan: &mut Plan, inv: &Inventory, var: &EnvVar) {
 }
 
 pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Result<()> {
+    writable(&var.loc)?;
     check_name(new)?;
     if var.value == Value::Keychain {
         bail!("{} is in the {STORE}; move it back with unsecure first, then rename it", var.name);
@@ -247,7 +297,15 @@ pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Resu
     plan.summary.push(format!("rename {} to {new} in {}", var.name, var.loc.id));
     let old = var.name.as_str();
     match &var.loc.target {
-        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
+        Target::Registry { backend, .. } => {
+            let mut moved = None;
+            plan.edit_reg(backend, old, |cur| {
+                moved = cur;
+                None
+            })?;
+            let moved = moved.with_context(|| format!("{old} not found"))?;
+            plan.edit_reg(backend, new, |_| Some(moved))
+        }
         Target::Json { file, path } => plan.edit_json(file, |root| {
             let env = jsonfile::obj_mut(root, path, false)?;
             *env = std::mem::take(env)
@@ -299,6 +357,11 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
             id = var.loc.id
         ),
         Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the {STORE}"),
+        Source::WinUser | Source::WinSystem => bail!(
+            "Windows variables only hold plain text, so they cannot read from the {STORE}.\n\
+             Move it into the MCP servers that need it: 8control secure {} --into <server>",
+            var.name
+        ),
         #[cfg(not(target_os = "macos"))]
         Source::Shell => bail!(
             "securing shell lines works on macOS only for now; on this system use `8control secure {} --into <server>` to move it into an MCP server",
@@ -331,7 +394,7 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
     plan.summary.push(format!("store {} in the {STORE} (service {}, account {})", var.name, secrets::SERVICE, var.name));
     let name = var.name.as_str();
     match &var.loc.target {
-        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
+        Target::Registry { .. } => unreachable!("refused above"),
         Target::Lines { file, style } => {
             plan.summary.push(format!("read it from the {STORE} in {}", var.loc.id));
             let style = *style;
@@ -368,7 +431,7 @@ pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
     plan.summary.push(format!("write {} back as plaintext in {}", var.name, var.loc.id));
     let name = var.name.as_str();
     match &var.loc.target {
-        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
+        Target::Registry { .. } => unreachable!("refused above"),
         Target::Lines { file, style } => {
             let style = *style;
             let rhs = lines::quote(&value, style);

@@ -273,7 +273,7 @@ fn registry(inv: &mut Inventory, ctx: &Ctx) {
             source,
             scope: None,
             server: None,
-            target: Target::Registry { scope },
+            target: Target::Registry { scope, backend: ctx.registry.clone() },
         };
         match envreg::read(&ctx.registry, scope) {
             Ok(vals) => {

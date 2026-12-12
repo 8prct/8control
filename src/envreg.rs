@@ -208,7 +208,30 @@ mod native {
         }
     }
 
-    pub fn broadcast() {}
+    /// WM_SETTINGCHANGE with "Environment", as the System Properties dialog
+    /// sends it, so Explorer and new programs pick up the change.
+    pub fn broadcast() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+        };
+        let what: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+        let mut result = 0usize;
+        // SAFETY: `what` is a NUL-terminated UTF-16 string that outlives the call.
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                what.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                5000,
+                &mut result,
+            )
+        };
+        if ok == 0 {
+            eprintln!("warning: could not tell running programs about the change; sign out and in if one does not see it");
+        }
+    }
 }
 
 #[cfg(not(windows))]

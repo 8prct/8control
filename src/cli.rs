@@ -573,13 +573,16 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
 }
 
 fn undo(ctx: &Ctx, yes: bool) -> Result<()> {
-    let Some((dir, files)) = write::undo_preview(ctx)? else {
+    let Some(u) = write::undo_preview(ctx)? else {
         eprintln!("There is nothing to undo.");
         return Ok(());
     };
-    eprintln!("Restore from backup {}:", ctx.tilde(&dir));
-    for (f, created) in &files {
+    eprintln!("Restore from backup {}:", ctx.tilde(&u.dir));
+    for (f, created) in &u.files {
         eprintln!("  {}{}", ctx.tilde(f), if *created { " (delete: 8control created it)" } else { "" });
+    }
+    for n in &u.registry {
+        eprintln!("  user-env: {n}");
     }
     eprintln!("{STORE} items are not changed by undo.");
     if !yes {

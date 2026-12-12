@@ -67,7 +67,12 @@ pub enum Target {
     /// `NAME=value` lines.
     Lines { file: PathBuf, style: LineStyle },
     /// Windows environment variables in the registry.
-    Registry { scope: RegScope },
+    Registry {
+        scope: RegScope,
+        /// Where to read and write it (from `Ctx`).
+        #[serde(skip)]
+        backend: crate::envreg::Backend,
+    },
 }
 
 impl Target {
@@ -82,7 +87,7 @@ impl Target {
     /// Where it lives, for display: `~/…` or the registry key.
     pub fn place(&self, ctx: &Ctx) -> String {
         match self {
-            Target::Registry { scope } => scope.key_name().into(),
+            Target::Registry { scope, .. } => scope.key_name().into(),
             other => ctx.tilde(other.file().expect("file targets have a file")),
         }
     }
