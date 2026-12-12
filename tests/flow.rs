@@ -47,9 +47,33 @@ fn home() -> Home {
         r#"{"mcpServers":{"notes":{"command":"/usr/local/bin/notes","args":[],"env":{"NOTES_TOKEN":"abc"}}}}"#);
     put(&h.join(".zshrc"), "# my rc\nexport PATH=\"$HOME/bin:$PATH\"\nexport OPENAI_API_KEY='sk-proj-abcdefghijkl'\nalias ll='ls -l'\n");
     put(&proj.join(".env"), "PORT=3000\nSTRIPE_KEY=sk_test_abcdefghijklmn\n");
+    put(&h.join(".codex/config.toml"), CODEX);
     let ctx = Ctx::new(h.clone(), proj.clone(), PathBuf::from("/opt/bin/8control"));
     Home { _dir: dir, ctx, proj }
 }
+
+const CODEX: &str = r#"# Codex settings
+model = "gpt-5"
+
+[mcp_servers.linear]
+command = "npx"
+args = ["-y", "linear-mcp"] # pinned
+env_vars = ["LINEAR_ORG"]
+
+[mcp_servers.linear.env]
+LINEAR_API_KEY = "lin_api_abcdefghijklmnopqrstuvwxyz" # rotate me
+LOG = "1"
+
+[mcp_servers.remote]
+url = "https://example.com/mcp"
+
+[shell_environment_policy]
+inherit = "core"
+set = { CI = "1" }
+
+[projects."/tmp/x"]
+trust_level = "trusted"
+"#;
 
 fn find<'a>(inv: &'a Inventory, name: &str, loc: &str) -> &'a EnvVar {
     inv.at(loc, name).unwrap_or_else(|| panic!("{name} not found in {loc}"))
@@ -80,10 +104,14 @@ fn discovers_every_source() {
         ("OPENAI_API_KEY", "shell:.zshrc"),
         ("PORT", "dotenv:.env@~/code/app"),
         ("STRIPE_KEY", "dotenv:.env@~/code/app"),
+        ("LINEAR_API_KEY", "codex:linear"),
+        ("LOG", "codex:linear"),
+        ("LINEAR_ORG", "codex:linear"),
+        ("CI", "codex-shell"),
     ] {
         assert!(got.contains(&(name.into(), loc.into())), "missing {name} @ {loc}: {got:?}");
     }
-    assert_eq!(inv.vars.len(), 10);
+    assert_eq!(inv.vars.len(), 14);
     assert!(find(&inv, "GITHUB_TOKEN", "mcp:github").plaintext_secret());
     assert!(!find(&inv, "DEBUG", "settings").secret);
     assert!(matches!(find(&inv, "ROOT", "project-mcp:fs@~/code/app").value, Value::Expansion(_)));
@@ -249,4 +277,63 @@ fn secure_and_unsecure_with_keychain() {
     assert!(fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap().contains("export OPENAI_API_KEY=sk-proj-rotated12345"));
     assert_eq!(keychain::get("GITHUB_TOKEN").unwrap(), None);
     assert_eq!(keychain::get("OPENAI_API_KEY").unwrap(), None);
+}
+
+#[test]
+fn codex_config_is_found_and_edited_in_place() {
+    let h = home();
+    let inv = discover(&h.ctx);
+    assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
+    let key = find(&inv, "LINEAR_API_KEY", "codex:linear");
+    assert_eq!(key.loc.source, Source::CodexMcp);
+    assert!(key.plaintext_secret());
+    assert_eq!(find(&inv, "LINEAR_ORG", "codex:linear").value, Value::Expansion("${LINEAR_ORG}".into()));
+    assert_eq!(find(&inv, "CI", "codex-shell").value, Value::Plain("1".into()));
+    assert!(inv.targets.iter().all(|t| t.id != "codex:remote"), "http servers take no env");
+
+    let cfg = h.ctx.codex_config();
+    let inv = apply(&h, |p, inv| {
+        let loc = &find(inv, "LOG", "codex:linear").loc;
+        ops::set(p, loc, "LOG", "2", Some(&Value::Plain("1".into())))?;
+        ops::set(p, loc, "NEW_ONE", "x", None)?;
+        ops::rename(p, inv, find(inv, "CI", "codex-shell"), "IS_CI")?;
+        ops::delete(p, inv, find(inv, "LINEAR_ORG", "codex:linear"))
+    });
+    let got = fs::read_to_string(&cfg).unwrap();
+    let want = CODEX
+        .replace("LOG = \"1\"\n", "LOG = \"2\"\nNEW_ONE = \"x\"\n")
+        .replace("env_vars = [\"LINEAR_ORG\"]", "env_vars = []")
+        .replace("set = { CI = \"1\" }", "set = { IS_CI = \"1\" }");
+    assert_eq!(got, want);
+    assert!(inv.at("codex:linear", "LINEAR_ORG").is_none());
+    assert_eq!(find(&inv, "IS_CI", "codex-shell").value, Value::Plain("1".into()));
+
+    // shell_environment_policy takes literals only.
+    let mut plan = Plan::default();
+    let err = ops::secure(&mut plan, &h.ctx, find(&inv, "IS_CI", "codex-shell")).unwrap_err();
+    assert!(err.to_string().contains("literal values"), "{err}");
+}
+
+/// Uses the real Keychain under service `8control-test`, and cleans up.
+#[test]
+fn codex_server_secure_and_unsecure() {
+    unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
+    keychain::delete("LINEAR_API_KEY").unwrap();
+    let h = home();
+    let cfg = h.ctx.codex_config();
+
+    let inv = apply(&h, |p, inv| ops::secure(p, &h.ctx, find(inv, "LINEAR_API_KEY", "codex:linear")));
+    let got = fs::read_to_string(&cfg).unwrap();
+    assert!(got.contains(r#"command = "/opt/bin/8control""#), "{got}");
+    assert!(got.contains(r#"args = ["exec", "--key", "LINEAR_API_KEY", "--", "npx", "-y", "linear-mcp"]"#), "{got}");
+    assert!(!got.contains("lin_api_"), "{got}");
+    assert!(got.starts_with("# Codex settings\n") && got.contains("[projects.\"/tmp/x\"]"), "{got}");
+    assert_eq!(keychain::get("LINEAR_API_KEY").unwrap().as_deref(), Some("lin_api_abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(find(&inv, "LINEAR_API_KEY", "codex:linear").value, Value::Keychain);
+
+    apply(&h, |p, inv| ops::unsecure(p, inv, find(inv, "LINEAR_API_KEY", "codex:linear")));
+    let got = fs::read_to_string(&cfg).unwrap();
+    assert!(got.contains(r#"command = "npx""#) && got.contains(r#"args = ["-y", "linear-mcp"]"#), "{got}");
+    assert!(got.contains(r#"LINEAR_API_KEY = "lin_api_abcdefghijklmnopqrstuvwxyz""#), "{got}");
+    assert_eq!(keychain::get("LINEAR_API_KEY").unwrap(), None);
 }

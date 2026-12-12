@@ -464,6 +464,8 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
                 "read by the app directly; keep the file out of git"
             } else if id.starts_with("settings") {
                 "settings.json can't use the Keychain; move it to your shell, then `8control secure`"
+            } else if id.starts_with("codex-shell") {
+                "Codex's shell_environment_policy can't use the Keychain; move it to your shell, then `8control secure`"
             } else {
                 "move it with `8control secure NAME --target ID`"
             };

@@ -2,7 +2,7 @@
 name = "eightcontrol"
 version = "0.1.0"
 edition = "2024"
-description = "One place to see and manage the env vars Claude Code, Claude Desktop and MCP servers use"
+description = "One place to see and manage the env vars Claude Code, Claude Desktop, Codex and MCP servers use"
 
 [lib]
 name = "eightcontrol"
@@ -22,6 +22,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 similar = "3.2.1"
 toml = "1.2.3"
+toml_edit = "0.25.21"
 
 [dev-dependencies]
 tempfile = "3.27.0"

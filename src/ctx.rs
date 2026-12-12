@@ -10,6 +10,8 @@ pub struct Ctx {
     pub cwd: PathBuf,
     /// Absolute path written into wrapped MCP server commands.
     pub exe: PathBuf,
+    /// Codex's config folder: `$CODEX_HOME`, or `~/.codex`.
+    pub codex_home: PathBuf,
 }
 
 #[derive(Deserialize, Default)]
@@ -21,7 +23,8 @@ struct Config {
 
 impl Ctx {
     pub fn new(home: PathBuf, cwd: PathBuf, exe: PathBuf) -> Self {
-        Self { home, cwd, exe }
+        let codex_home = home.join(".codex");
+        Self { home, cwd, exe, codex_home }
     }
 
     pub fn from_env() -> Result<Self> {
@@ -35,7 +38,10 @@ impl Ctx {
         } else {
             std::env::current_exe()?
         };
-        Ok(Self { home, cwd, exe })
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| home.join(".codex"), PathBuf::from);
+        Ok(Self { home, cwd, exe, codex_home })
     }
 
     pub fn claude_dir(&self) -> PathBuf {
@@ -47,6 +53,9 @@ impl Ctx {
     pub fn desktop_config(&self) -> PathBuf {
         self.home
             .join("Library/Application Support/Claude/claude_desktop_config.json")
+    }
+    pub fn codex_config(&self) -> PathBuf {
+        self.codex_home.join("config.toml")
     }
     pub fn config_dir(&self) -> PathBuf {
         self.home.join(".config/8control")

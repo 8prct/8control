@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ctx::Ctx;
 use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
-use crate::{detect, jsonfile, lines, mcp};
+use crate::{detect, jsonfile, lines, mcp, tomlfile};
 
 #[derive(Default, Debug, Serialize)]
 pub struct Inventory {
@@ -70,6 +70,15 @@ pub fn discover(ctx: &Ctx) -> Inventory {
         mcp_servers(&mut inv, ctx, s, &desktop, &["mcpServers"], Source::DesktopMcp, None);
     }
 
+    // Codex: user config, then project configs that exist.
+    codex(&mut inv, ctx, &ctx.codex_config(), None);
+    for p in &projects {
+        let f = p.join(".codex/config.toml");
+        if f.exists() {
+            codex(&mut inv, ctx, &f, Some(p));
+        }
+    }
+
     for f in ctx.shell_files() {
         let always = f.file_name().is_some_and(|n| n == ".zshrc");
         line_file(&mut inv, ctx, &f, LineStyle::Shell, None, always);
@@ -104,11 +113,10 @@ fn read_json(file: &Path, warnings: &mut Vec<String>) -> Option<J> {
 }
 
 fn json_value(v: &J) -> Value {
-    let s = match v {
-        J::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    if s.contains("${") { Value::Expansion(s) } else { Value::Plain(s) }
+    match v {
+        J::String(s) => text_value(s),
+        other => text_value(&other.to_string()),
+    }
 }
 
 fn push(inv: &mut Inventory, name: &str, value: Value, loc: &Location) {
@@ -178,6 +186,69 @@ fn mcp_servers(
         }
         inv.targets.push(loc);
     }
+}
+
+fn codex(inv: &mut Inventory, ctx: &Ctx, file: &Path, scope: Option<&Path>) {
+    let doc = match tomlfile::read(file) {
+        Ok(Some(d)) => d,
+        Ok(None) => return,
+        Err(e) => {
+            inv.warnings.push(format!("{e:#}"));
+            return;
+        }
+    };
+    let loc = |id: String, source, server: Option<&str>, path: &[&str]| Location {
+        id: scoped(ctx, id, scope),
+        source,
+        scope: scope.map(Path::to_path_buf),
+        server: server.map(str::to_string),
+        target: Target::Toml { file: file.into(), path: path.iter().map(|s| s.to_string()).collect() },
+    };
+
+    if let Some(servers) = doc.get("mcp_servers").and_then(|i| i.as_table_like()) {
+        for (name, srv) in servers.iter() {
+            // Only stdio servers (with a command) take env vars.
+            let Some(srv) = srv.as_table_like() else { continue };
+            if !srv.contains_key("command") {
+                continue;
+            }
+            let l = loc(format!("codex:{name}"), Source::CodexMcp, Some(name), &["mcp_servers", name, "env"]);
+            let mut seen = Vec::new();
+            if let Some(env) = srv.get("env").and_then(|i| i.as_table_like()) {
+                for (k, v) in env.iter() {
+                    push(inv, k, text_value(&tomlfile::text(v)), &l);
+                    seen.push(k.to_string());
+                }
+            }
+            // `env_vars` passes a variable through from Codex's own environment.
+            for k in tomlfile::env_vars(srv) {
+                if !seen.contains(&k) {
+                    push(inv, &k, Value::Expansion(format!("${{{k}}}")), &l);
+                    seen.push(k);
+                }
+            }
+            for k in mcp::exec_keys(&tomlfile::command_json(srv)).unwrap_or_default() {
+                push(inv, &k, Value::Keychain, &l);
+            }
+            inv.targets.push(l);
+        }
+    }
+
+    let l = loc("codex-shell".into(), Source::CodexShell, None, &["shell_environment_policy", "set"]);
+    if let Some(set) = doc
+        .get("shell_environment_policy")
+        .and_then(|i| i.get("set"))
+        .and_then(|i| i.as_table_like())
+    {
+        for (k, v) in set.iter() {
+            push(inv, k, text_value(&tomlfile::text(v)), &l);
+        }
+    }
+    inv.targets.push(l);
+}
+
+fn text_value(s: &str) -> Value {
+    if s.contains("${") { Value::Expansion(s.into()) } else { Value::Plain(s.into()) }
 }
 
 fn line_file(inv: &mut Inventory, ctx: &Ctx, file: &Path, style: LineStyle, scope: Option<&Path>, always: bool) {

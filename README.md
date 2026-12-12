@@ -1,6 +1,6 @@
 # 8control
 
-One place to see and manage the environment variables that Claude Code, Claude Desktop and MCP servers use. It finds them in every config file, shows where each one lives, edits them in place, and can move secrets into the macOS Keychain.
+One place to see and manage the environment variables that Claude Code, Claude Desktop, Codex and MCP servers use. It finds them in every config file, shows where each one lives, edits them in place, and can move secrets into the macOS Keychain.
 
 ```sh
 cargo install --path .     # installs ~/.cargo/bin/8control
@@ -17,6 +17,9 @@ cargo install --path .     # installs ~/.cargo/bin/8control
 | `mcp:<server>@~/proj` | `~/.claude.json` local-scope (per-project) MCP servers |
 | `project-mcp:<server>@~/proj` | `<project>/.mcp.json` |
 | `desktop:<server>` | `~/Library/Application Support/Claude/claude_desktop_config.json` |
+| `codex:<server>` | `~/.codex/config.toml` (or `$CODEX_HOME`) MCP servers: `env`, and `env_vars` names passed through from Codex's environment |
+| `codex:<server>@~/proj` | `<project>/.codex/config.toml`, when it exists |
+| `codex-shell` | `[shell_environment_policy] set` in Codex's `config.toml` (variables for the commands Codex runs) |
 | `shell:.zshrc` and others | `export NAME=…` in `~/.zshrc`, `.zprofile`, `.zshenv`, `.bash_profile`, `.bashrc` |
 | `dotenv:.env@~/proj` | `<project>/.env`, `.env.local` |
 
@@ -51,9 +54,10 @@ A `--target` id without `@…` also matches the current project, so inside a pro
 
 - **Shell files**: the line becomes
   `export NAME="$(security find-generic-password -s 8control -a NAME -w 2>/dev/null)"`.
-- **MCP servers** (Claude Code, `.mcp.json`, Claude Desktop): the value is removed from `env`, and the server's command is wrapped:
+- **MCP servers** (Claude Code, `.mcp.json`, Claude Desktop, Codex): the value is removed from `env`, and the server's command is wrapped:
   `8control exec --key NAME -- <original command>`. `exec` reads the Keychain and starts the real server. `unsecure` restores the original command.
 - **Claude Code `settings.json`**: not possible, because `env` there only takes literal values. Move the variable to your shell instead; Claude Code inherits it when started from a terminal.
+- **Codex `shell_environment_policy.set`**: not possible, for the same reason as `settings.json`. Move it to your shell instead.
 - **`.env` files**: not possible, because apps read them directly. `scan` warns when such a file is not git-ignored.
 
 Changing a Keychain-backed variable (`set`, or `e` in the interactive view) updates the Keychain item. Every place that reads it gets the new value.
@@ -64,7 +68,8 @@ Changing a Keychain-backed variable (`set`, or `e` in the interactive view) upda
 - Files are replaced in one step (written to a temporary file, then renamed), and symlinks are kept.
 - If a file changes between the preview and the write, nothing is written.
 - 8control warns when it edits `~/.claude.json` while Claude Code is running, because Claude Code rewrites that file.
-- Restart Claude Code or Claude Desktop, or open a new shell, to pick up changes.
+- Codex's `config.toml` is edited with `toml_edit`, so comments, ordering and formatting outside the changed keys stay as they were.
+- Restart Claude Code, Claude Desktop or Codex, or open a new shell, to pick up changes.
 
 ## Interactive keys
 

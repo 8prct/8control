@@ -14,6 +14,10 @@ pub enum Source {
     ProjectMcp,
     /// MCP server in Claude Desktop's config
     DesktopMcp,
+    /// MCP server in Codex's `config.toml`
+    CodexMcp,
+    /// `[shell_environment_policy] set` in Codex's `config.toml`
+    CodexShell,
     Shell,
     Dotenv,
 }
@@ -25,12 +29,14 @@ impl Source {
             Source::ClaudeMcp => "mcp",
             Source::ProjectMcp => "project-mcp",
             Source::DesktopMcp => "desktop",
+            Source::CodexMcp => "codex",
+            Source::CodexShell => "codex-shell",
             Source::Shell => "shell",
             Source::Dotenv => "dotenv",
         }
     }
     pub fn is_mcp(self) -> bool {
-        matches!(self, Source::ClaudeMcp | Source::ProjectMcp | Source::DesktopMcp)
+        matches!(self, Source::ClaudeMcp | Source::ProjectMcp | Source::DesktopMcp | Source::CodexMcp)
     }
 }
 
@@ -48,6 +54,8 @@ pub enum Target {
     /// A JSON object reached through `path` (for example `["env"]` or
     /// `["mcpServers", "github", "env"]`).
     Json { file: PathBuf, path: Vec<String> },
+    /// A TOML table reached through `path` (Codex's `config.toml`).
+    Toml { file: PathBuf, path: Vec<String> },
     /// `NAME=value` lines.
     Lines { file: PathBuf, style: LineStyle },
 }
@@ -55,7 +63,7 @@ pub enum Target {
 impl Target {
     pub fn file(&self) -> &Path {
         match self {
-            Target::Json { file, .. } | Target::Lines { file, .. } => file,
+            Target::Json { file, .. } | Target::Toml { file, .. } | Target::Lines { file, .. } => file,
         }
     }
 }

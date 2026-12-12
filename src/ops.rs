@@ -9,7 +9,8 @@ use crate::ctx::Ctx;
 use crate::discover::Inventory;
 use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
 use crate::write::{self, Change};
-use crate::{detect, jsonfile, keychain, lines, mcp};
+use crate::{detect, jsonfile, keychain, lines, mcp, tomlfile};
+use toml_edit::DocumentMut;
 
 #[derive(Default, Debug)]
 pub struct Plan {
@@ -51,6 +52,14 @@ impl Plan {
         })
     }
 
+    fn edit_toml(&mut self, file: &Path, f: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
+        self.edit(file, |s| {
+            let mut doc = tomlfile::parse(s).with_context(|| format!("{} is not valid TOML", file.display()))?;
+            f(&mut doc)?;
+            Ok(doc.to_string())
+        })
+    }
+
     fn hide(&mut self, name: &str, value: &str) {
         if detect::looks_secret(name, value) {
             self.sensitive.push(value.into());
@@ -84,6 +93,9 @@ impl Plan {
         }
         if self.files().any(|f| ctx.shell_files().iter().any(|s| s == f)) {
             notes.push("Shell files are read when a shell starts: open a new terminal (and restart Claude Code from it).");
+        }
+        if self.files().any(|f| f.extension().is_some_and(|e| e == "toml")) {
+            notes.push("Codex reads config.toml at startup: restart it to pick up the change.");
         }
         for n in notes {
             out += &format!("\nNote: {n}");
@@ -144,6 +156,14 @@ pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: O
             jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value));
             Ok(())
         }),
+        Target::Toml { file, path } => plan.edit_toml(file, |doc| {
+            tomlfile::table_mut(doc, path, true)?.insert(name, tomlfile::string(value));
+            // A literal value replaces passing it through from the environment.
+            if let Some(srv) = codex_server(doc, path) {
+                tomlfile::remove_env_var(srv, name);
+            }
+            Ok(())
+        }),
         Target::Lines { file, style } => {
             let style = *style;
             // Shell lines that expand other variables are edited as written.
@@ -172,6 +192,21 @@ pub fn delete(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
         }
         (Target::Json { file, path }, _) => plan.edit_json(file, |root| {
             jsonfile::obj_mut(root, path, false)?.shift_remove(name);
+            Ok(())
+        })?,
+        (Target::Toml { file, path }, Value::Keychain) => {
+            let sp = server_path(path);
+            plan.edit_toml(file, |doc| {
+                tomlfile::with_command(tomlfile::table_mut(doc, &sp, false)?, |srv| mcp::unwrap_key(srv, name))
+            })?;
+            release_keychain(plan, inv, var);
+        }
+        (Target::Toml { file, path }, _) => plan.edit_toml(file, |doc| {
+            let mut found = tomlfile::table_mut(doc, path, false).is_ok_and(|t| t.remove(name).is_some());
+            if let Some(srv) = codex_server(doc, path) {
+                found |= tomlfile::remove_env_var(srv, name);
+            }
+            anyhow::ensure!(found, "{name} not found in {}", path.join("."));
             Ok(())
         })?,
         (Target::Lines { file, style }, v) => {
@@ -220,11 +255,32 @@ pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Resu
                 .collect();
             Ok(())
         }),
+        Target::Toml { file, path } => plan.edit_toml(file, |doc| {
+            if let Ok(t) = tomlfile::table_mut(doc, path, false)
+                && t.contains_key(old)
+            {
+                tomlfile::rename(t, old, new);
+                return Ok(());
+            }
+            let srv = codex_server(doc, path).with_context(|| format!("{old} not found"))?;
+            let a = srv.get_mut("env_vars").and_then(toml_edit::Item::as_array_mut).context("no env_vars list")?;
+            let i = a.iter().position(|v| v.as_str() == Some(old)).with_context(|| format!("{old} not found"))?;
+            a.replace(i, new);
+            Ok(())
+        }),
         Target::Lines { file, style } => {
             let style = *style;
             plan.edit(file, |s| Ok(lines::rename(s, style, old, new)))
         }
     }
+}
+
+/// The Codex MCP server table that owns an `env` path, if it is one.
+fn codex_server<'a>(doc: &'a mut DocumentMut, path: &[String]) -> Option<&'a mut dyn toml_edit::TableLike> {
+    if path.len() != 3 || path[0] != "mcp_servers" {
+        return None;
+    }
+    tomlfile::table_mut(doc, &server_path(path), false).ok()
 }
 
 /// Move a plaintext value into the Keychain and point its location at it.
@@ -242,6 +298,14 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
             id = var.loc.id
         ),
         Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the Keychain"),
+        Source::CodexShell => bail!(
+            "Codex's `shell_environment_policy.set` only accepts literal values, so it cannot read from the Keychain.\n\
+             Move it to your shell instead (Codex inherits it when started from a terminal):\n  \
+             8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
+             8control rm {n} --target {id}",
+            n = var.name,
+            id = var.loc.id
+        ),
         _ => {}
     }
     if let Some(existing) = keychain::get(&var.name)?
@@ -265,6 +329,15 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
             plan.summary.push(format!("read it from the Keychain in {}", var.loc.id));
             let style = *style;
             plan.edit(file, |s| Ok(lines::set(s, style, name, &lines::keychain_rhs(name))))
+        }
+        Target::Toml { file, path } => {
+            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the Keychain", var.loc.id));
+            let sp = server_path(path);
+            let exe = ctx.exe.clone();
+            plan.edit_toml(file, |doc| {
+                tomlfile::table_mut(doc, path, false)?.remove(name);
+                tomlfile::with_command(tomlfile::table_mut(doc, &sp, false)?, |srv| mcp::wrap(srv, &exe, name))
+            })
         }
         Target::Json { file, path } => {
             plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the Keychain", var.loc.id));
@@ -298,6 +371,14 @@ pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
             plan.edit_json(file, |root| {
                 mcp::unwrap_key(jsonfile::obj_mut(root, &sp, false)?, name)?;
                 jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value.as_str()));
+                Ok(())
+            })?;
+        }
+        Target::Toml { file, path } => {
+            let sp = server_path(path);
+            plan.edit_toml(file, |doc| {
+                tomlfile::with_command(tomlfile::table_mut(doc, &sp, false)?, |srv| mcp::unwrap_key(srv, name))?;
+                tomlfile::table_mut(doc, path, true)?.insert(name, tomlfile::string(&value));
                 Ok(())
             })?;
         }
