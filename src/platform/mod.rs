@@ -3,6 +3,7 @@
 //! Desktop keeps its config.
 
 mod clipboard;
+pub mod exec;
 #[cfg(any(windows, target_os = "linux"))]
 mod keyring_store;
 #[cfg(target_os = "macos")]

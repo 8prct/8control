@@ -76,6 +76,21 @@ set = { CI = "1" }
 trust_level = "trusted"
 "#;
 
+/// Point the secret store at the throwaway service. False (skip the test)
+/// when this machine has no store, such as Linux CI without a desktop keyring.
+fn test_store() -> bool {
+    // Every test sets the same value, so parallel tests agree.
+    unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
+    match secrets::delete("8CONTROL_PROBE") {
+        Ok(()) => true,
+        Err(e) if e.to_string().contains("no Secret Service") => {
+            eprintln!("skipping: {e}");
+            false
+        }
+        Err(e) => panic!("{e:#}"),
+    }
+}
+
 fn find<'a>(inv: &'a Inventory, name: &str, loc: &str) -> &'a EnvVar {
     inv.at(loc, name).unwrap_or_else(|| panic!("{name} not found in {loc}"))
 }
@@ -224,8 +239,9 @@ fn settings_and_dotenv_cannot_be_secured() {
 /// Uses the real Keychain under service `8control-test`, and cleans up.
 #[test]
 fn secure_and_unsecure_with_keychain() {
-    // Only this test reads the variable, and it is set before any Keychain call.
-    unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
+    if !test_store() {
+        return;
+    }
     for k in ["GITHUB_TOKEN", "OPENAI_API_KEY"] {
         secrets::delete(k).unwrap();
     }
@@ -318,7 +334,9 @@ fn codex_config_is_found_and_edited_in_place() {
 /// Uses the real Keychain under service `8control-test`, and cleans up.
 #[test]
 fn codex_server_secure_and_unsecure() {
-    unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
+    if !test_store() {
+        return;
+    }
     secrets::delete("LINEAR_API_KEY").unwrap();
     let h = home();
     let cfg = h.ctx.codex_config();
@@ -419,4 +437,24 @@ fn shell_secure_refused_off_macos() {
     let err = ops::secure(&mut plan, &h.ctx, find(&inv, "OPENAI_API_KEY", "shell:.zshrc")).unwrap_err();
     assert!(err.to_string().contains("macOS only"), "{err}");
     assert!(plan.is_empty());
+}
+
+/// npx, uvx and similar are .cmd shims on Windows; exec must find and run them.
+#[cfg(windows)]
+#[test]
+fn exec_runs_cmd_shims() {
+    assert!(test_store());
+    secrets::set("MY_KEY", "shim-value-123").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("shim.cmd"), "@echo %MY_KEY%\r\n").unwrap();
+    let path = format!("{};{}", dir.path().display(), std::env::var("PATH").unwrap_or_default());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_8control"))
+        .env("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test")
+        .env("PATH", path)
+        .args(["exec", "--key", "MY_KEY", "--", "shim"])
+        .output()
+        .unwrap();
+    secrets::delete("MY_KEY").unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shim-value-123");
 }

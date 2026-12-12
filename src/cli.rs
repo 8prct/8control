@@ -261,27 +261,14 @@ pub fn run(cli: Cli) -> Result<()> {
 
 /// Replace this process with `command`, adding the Keychain values.
 fn exec(keys: &[String], command: &[String]) -> Result<()> {
-    let mut cmd = std::process::Command::new(&command[0]);
-    cmd.args(&command[1..]);
+    let mut env = Vec::new();
     for k in keys {
         match secrets::get(k)? {
-            Some(v) => {
-                cmd.env(k, v);
-            }
+            Some(v) => env.push((k.clone(), v)),
             None => bail!("the {STORE} has no item for {k}; store it with `8control set {k}`"),
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(err).with_context(|| format!("could not start {}", command[0]))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-        bail!("exec is not supported on this system yet")
-    }
+    match crate::platform::exec::run(command, &env)? {}
 }
 
 fn resolve_target<'a>(ctx: &Ctx, inv: &'a Inventory, spec: &str) -> Result<&'a Location> {
