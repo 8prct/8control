@@ -669,3 +669,122 @@ fn native_registry_write_round_trip() {
     assert_eq!(back, Some(envreg::RegValue { data: r"%USERPROFILE%\bin".into(), expand: true }));
     assert_eq!(gone, None);
 }
+
+fn targets_named<'a>(inv: &'a Inventory, ids: &[&str]) -> Vec<eightcontrol::model::Location> {
+    ids.iter()
+        .map(|id| inv.targets.iter().find(|t| t.id == *id).unwrap_or_else(|| panic!("no target {id}")).clone())
+        .collect()
+}
+
+#[test]
+fn secure_into_two_servers() {
+    if !test_store() {
+        return;
+    }
+    secrets::delete("ANTHROPIC_API_KEY").unwrap();
+    let h = home();
+    let settings = h.ctx.claude_dir().join("settings.json");
+    let desktop = h.ctx.desktop_config();
+    let originals: Vec<String> = [&settings, &h.ctx.claude_json(), &desktop].iter().map(|f| fs::read_to_string(f).unwrap()).collect();
+
+    let inv = apply(&h, |p, inv| {
+        let servers = targets_named(inv, &["mcp:github", "desktop:notes"]);
+        ops::secure_into(p, &h.ctx, inv, find(inv, "ANTHROPIC_API_KEY", "settings"), &servers)
+    });
+    assert_eq!(secrets::get("ANTHROPIC_API_KEY").unwrap().as_deref(), Some("sk-ant-api03-abcdefghijklmnop"));
+    assert!(read_json(&settings)["env"].get("ANTHROPIC_API_KEY").is_none());
+    let gh = &read_json(&h.ctx.claude_json())["mcpServers"]["github"];
+    assert_eq!(gh["args"], json!(["exec", "--key", "ANTHROPIC_API_KEY", "--", "npx", "-y", "server-github"]));
+    let notes = &read_json(&desktop)["mcpServers"]["notes"];
+    assert_eq!(notes["args"], json!(["exec", "--key", "ANTHROPIC_API_KEY", "--", "/usr/local/bin/notes"]));
+    assert_eq!(find(&inv, "ANTHROPIC_API_KEY", "mcp:github").value, Value::Keychain);
+    assert_eq!(find(&inv, "ANTHROPIC_API_KEY", "desktop:notes").value, Value::Keychain);
+
+    write::undo(&h.ctx).unwrap();
+    let now: Vec<String> = [&settings, &h.ctx.claude_json(), &desktop].iter().map(|f| fs::read_to_string(f).unwrap()).collect();
+    assert_eq!(now, originals);
+    secrets::delete("ANTHROPIC_API_KEY").unwrap();
+}
+
+#[test]
+fn secure_into_already_wrapped_server() {
+    if !test_store() {
+        return;
+    }
+    for k in ["NOTES_TOKEN", "STUDIO_API_KEY"] {
+        secrets::delete(k).unwrap();
+    }
+    let h = home();
+    let desktop = h.ctx.desktop_config();
+    apply(&h, |p, inv| ops::secure(p, &h.ctx, find(inv, "NOTES_TOKEN", "desktop:notes")));
+    // The same key as plaintext in the server and in settings.
+    apply(&h, |p, inv| {
+        let notes = &targets_named(inv, &["desktop:notes"])[0];
+        ops::set(p, notes, "STUDIO_API_KEY", "studio-abcdefghijklmnopqrst", None)?;
+        let settings = &targets_named(inv, &["settings"])[0];
+        ops::set(p, settings, "STUDIO_API_KEY", "studio-abcdefghijklmnopqrst", None)
+    });
+    apply(&h, |p, inv| {
+        let servers = targets_named(inv, &["desktop:notes"]);
+        ops::secure_into(p, &h.ctx, inv, find(inv, "STUDIO_API_KEY", "settings"), &servers)
+    });
+    let notes = &read_json(&desktop)["mcpServers"]["notes"];
+    assert_eq!(
+        notes["args"],
+        json!(["exec", "--key", "NOTES_TOKEN", "--key", "STUDIO_API_KEY", "--", "/usr/local/bin/notes"])
+    );
+    assert!(notes["env"].get("STUDIO_API_KEY").is_none(), "{notes}");
+    for k in ["NOTES_TOKEN", "STUDIO_API_KEY"] {
+        secrets::delete(k).unwrap();
+    }
+}
+
+#[test]
+fn secure_into_from_user_env() {
+    if !test_store() {
+        return;
+    }
+    secrets::delete("ROBLOX_KEY").unwrap();
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let cfg = h.ctx.codex_config();
+    apply(&h, |p, inv| {
+        let servers = targets_named(inv, &["codex:linear"]);
+        ops::secure_into(p, &h.ctx, inv, find(inv, "ROBLOX_KEY", "user-env"), &servers)
+    });
+    assert!(reg_user(&f).get("ROBLOX_KEY").is_none());
+    let got = fs::read_to_string(&cfg).unwrap();
+    assert!(got.contains(r#"args = ["exec", "--key", "ROBLOX_KEY", "--", "npx", "-y", "linear-mcp"]"#), "{got}");
+    assert_eq!(secrets::get("ROBLOX_KEY").unwrap().as_deref(), Some("rbx-abcdefghijklmnopqrstuv"));
+
+    write::undo(&h.ctx).unwrap();
+    assert_eq!(reg_user(&f)["ROBLOX_KEY"]["data"], "rbx-abcdefghijklmnopqrstuv");
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), CODEX);
+    secrets::delete("ROBLOX_KEY").unwrap();
+}
+
+#[test]
+fn secure_into_refusals() {
+    if !test_store() {
+        return;
+    }
+    let h = home();
+    let inv = apply(&h, |p, inv| {
+        let settings = &targets_named(inv, &["settings"])[0];
+        ops::set(p, settings, "BLENDER_API_KEY", "blender-abcdefghijklmnopq", None)
+    });
+    let github = targets_named(&inv, &["mcp:github"]);
+    let mut plan = Plan::default();
+    let err = ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "STRIPE_KEY", "dotenv:.env@~/code/app"), &github).unwrap_err();
+    assert!(err.to_string().contains(".env"), "{err}");
+    let err = ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "BLENDER_API_KEY", "settings"), &[]).unwrap_err();
+    assert!(err.to_string().contains("mcp:github") && err.to_string().contains("desktop:notes"), "{err}");
+    let not_mcp = targets_named(&inv, &["settings.local"]);
+    let err = ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "BLENDER_API_KEY", "settings"), &not_mcp).unwrap_err();
+    assert!(err.to_string().contains("not an MCP server"), "{err}");
+    secrets::set("BLENDER_API_KEY", "a-different-value").unwrap();
+    let err = ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "BLENDER_API_KEY", "settings"), &github).unwrap_err();
+    secrets::delete("BLENDER_API_KEY").unwrap();
+    assert!(err.to_string().contains("different value"), "{err}");
+    assert!(plan.is_empty());
+}

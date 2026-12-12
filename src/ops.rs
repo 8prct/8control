@@ -350,17 +350,14 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
     match var.loc.source {
         Source::ClaudeSettings => bail!(
             "Claude Code's settings.json `env` only accepts literal values, so it cannot read from the {STORE}.\n\
-             Move it to your shell instead (Claude Code inherits it when started from a terminal):\n  \
-             8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
-             8control rm {n} --target {id}",
-            n = var.name,
-            id = var.loc.id
+             Move it into the MCP servers that need it: 8control secure {n} --into <server>  (server ids: `8control targets`)",
+            n = var.name
         ),
         Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the {STORE}"),
         Source::WinUser | Source::WinSystem => bail!(
             "Windows variables only hold plain text, so they cannot read from the {STORE}.\n\
-             Move it into the MCP servers that need it: 8control secure {} --into <server>",
-            var.name
+             Move it into the MCP servers that need it: 8control secure {n} --into <server>  (server ids: `8control targets`)",
+            n = var.name
         ),
         #[cfg(not(target_os = "macos"))]
         Source::Shell => bail!(
@@ -369,29 +366,13 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
         ),
         Source::CodexShell => bail!(
             "Codex's `shell_environment_policy.set` only accepts literal values, so it cannot read from the {STORE}.\n\
-             Move it to your shell instead (Codex inherits it when started from a terminal):\n  \
-             8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
-             8control rm {n} --target {id}",
-            n = var.name,
-            id = var.loc.id
+             Move it into the MCP servers that need it: 8control secure {n} --into <server>  (server ids: `8control targets`)",
+            n = var.name
         ),
         _ => {}
     }
-    if let Some(existing) = secrets::get(&var.name)?
-        && existing != *value
-    {
-        bail!(
-            "The Keychain already has a different value for {}. Update it first (8control set {} on a {STORE}-backed place) or remove the old item.",
-            var.name,
-            var.name
-        );
-    }
-    plan.hide(&var.name, value);
-    plan.sensitive.push(value.clone());
-    if !plan.kc_set.iter().any(|(a, _)| *a == var.name) {
-        plan.kc_set.push((var.name.clone(), value.clone()));
-    }
-    plan.summary.push(format!("store {} in the {STORE} (service {}, account {})", var.name, secrets::SERVICE, var.name));
+    check_store(&var.name, value)?;
+    store_value(plan, &var.name, value);
     let name = var.name.as_str();
     match &var.loc.target {
         Target::Registry { .. } => unreachable!("refused above"),
@@ -400,25 +381,94 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
             let style = *style;
             plan.edit(file, |s| Ok(lines::set(s, style, name, &lines::keychain_rhs(name))))
         }
+        Target::Toml { .. } | Target::Json { .. } => wrap_into(plan, ctx, &var.loc, name),
+    }
+}
+
+/// Refuse when the store already holds a different value under this name.
+fn check_store(name: &str, value: &str) -> Result<()> {
+    if let Some(existing) = secrets::get(name)?
+        && existing != value
+    {
+        bail!(
+            "The {STORE} already has a different value for {name}. Update it first (8control set {name} on a {STORE}-backed place) or remove the old item."
+        );
+    }
+    Ok(())
+}
+
+fn store_value(plan: &mut Plan, name: &str, value: &str) {
+    plan.hide(name, value);
+    plan.sensitive.push(value.into());
+    if !plan.kc_set.iter().any(|(a, _)| a == name) {
+        plan.kc_set.push((name.into(), value.into()));
+    }
+    plan.summary.push(format!("store {name} in the {STORE} (service {}, account {name})", secrets::SERVICE));
+}
+
+/// Start an MCP server through `8control exec` so it gets `name` from the
+/// store, and drop any plaintext copy from its `env`.
+fn wrap_into(plan: &mut Plan, ctx: &Ctx, server: &Location, name: &str) -> Result<()> {
+    plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", server.id));
+    let exe = ctx.exe.clone();
+    match &server.target {
         Target::Toml { file, path } => {
-            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", var.loc.id));
             let sp = server_path(path);
-            let exe = ctx.exe.clone();
             plan.edit_toml(file, |doc| {
-                tomlfile::table_mut(doc, path, false)?.remove(name);
+                if let Ok(env) = tomlfile::table_mut(doc, path, false) {
+                    env.remove(name);
+                }
                 tomlfile::with_command(tomlfile::table_mut(doc, &sp, false)?, |srv| mcp::wrap(srv, &exe, name))
             })
         }
         Target::Json { file, path } => {
-            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", var.loc.id));
             let sp = server_path(path);
-            let exe = ctx.exe.clone();
             plan.edit_json(file, |root| {
-                jsonfile::obj_mut(root, path, false)?.shift_remove(name);
+                if let Ok(env) = jsonfile::obj_mut(root, path, false) {
+                    env.shift_remove(name);
+                }
                 mcp::wrap(jsonfile::obj_mut(root, &sp, false)?, &exe, name)
             })
         }
+        _ => bail!("{} is not an MCP server", server.id),
     }
+}
+
+/// A plaintext value in a place that cannot read from the store itself, so
+/// it has to move into MCP servers instead (`secure --into`).
+pub fn movable(var: &EnvVar) -> bool {
+    matches!(var.value, Value::Plain(_))
+        && matches!(var.loc.source, Source::WinUser | Source::ClaudeSettings | Source::CodexShell)
+}
+
+/// Move a key into MCP servers: store it, start each server through
+/// `8control exec` with it, and remove the plaintext original.
+pub fn secure_into(plan: &mut Plan, ctx: &Ctx, inv: &Inventory, var: &EnvVar, servers: &[Location]) -> Result<()> {
+    let Value::Plain(value) = &var.value else {
+        bail!("{} in {} is not a plaintext value", var.name, var.loc.id);
+    };
+    if var.loc.source == Source::Dotenv {
+        bail!(".env files are read directly by apps, so their values cannot move into the {STORE}");
+    }
+    if !movable(var) {
+        bail!("{} can be secured where it is: 8control secure {} --target {}", var.loc.id, var.name, var.loc.id);
+    }
+    if servers.is_empty() {
+        let ids: Vec<&str> = inv.targets.iter().filter(|t| t.source.is_mcp()).map(|t| t.id.as_str()).collect();
+        if ids.is_empty() {
+            bail!("no MCP servers found to move {} into", var.name);
+        }
+        bail!("say which MCP servers need {} with --into; servers here: {}", var.name, ids.join(", "));
+    }
+    if let Some(s) = servers.iter().find(|s| !s.source.is_mcp()) {
+        bail!("{} is not an MCP server", s.id);
+    }
+    check_store(&var.name, value)?;
+    store_value(plan, &var.name, value);
+    for s in servers {
+        wrap_into(plan, ctx, s, &var.name)?;
+    }
+    delete(plan, inv, var)
 }
 
 /// Put a Keychain-backed value back into its location as plaintext.

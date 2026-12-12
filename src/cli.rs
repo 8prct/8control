@@ -78,9 +78,13 @@ enum Cmd {
         #[command(flatten)]
         w: WriteOpts,
     },
-    /// Move a plaintext value into the macOS Keychain
+    /// Move a plaintext value into the secret store (Keychain, Credential Manager, Secret Service)
     Secure {
         name: String,
+        /// MCP servers that need it (repeat for several). For values in places
+        /// that cannot read the store: Windows user variables, settings.json, codex-shell
+        #[arg(long = "into", value_name = "SERVER")]
+        into: Vec<String>,
         #[command(flatten)]
         w: WriteOpts,
     },
@@ -221,11 +225,19 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             finish(&ctx, plan, &w)
         }
-        Cmd::Secure { name, w } => {
+        Cmd::Secure { name, into, w } => {
             let mut plan = Plan::default();
             let vars = select(&ctx, &inv, &name, w.target.as_deref(), w.all)?;
+            let servers = into
+                .iter()
+                .map(|id| resolve_target(&ctx, &inv, id).cloned())
+                .collect::<Result<Vec<Location>>>()?;
             for v in vars.into_iter().filter(|v| v.value != Value::Keychain) {
-                ops::secure(&mut plan, &ctx, v)?;
+                if !servers.is_empty() || ops::movable(v) {
+                    ops::secure_into(&mut plan, &ctx, &inv, v, &servers)?;
+                } else {
+                    ops::secure(&mut plan, &ctx, v)?;
+                }
             }
             finish(&ctx, plan, &w)
         }
@@ -538,10 +550,8 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
                 "a tool's own key file, read directly; keep it private (chmod 600)"
             } else if id.starts_with("dotenv:") {
                 "read by the app directly; keep the file out of git"
-            } else if id.starts_with("settings") {
-                &format!("settings.json can't use the {STORE}; move it to your shell, then `8control secure`")
-            } else if id.starts_with("codex-shell") {
-                &format!("Codex's shell_environment_policy can't use the {STORE}; move it to your shell, then `8control secure`")
+            } else if id.starts_with("settings") || id.starts_with("codex-shell") || id == "user-env" {
+                "move it into the MCP servers that need it: `8control secure NAME --into <server>`"
             } else {
                 "move it with `8control secure NAME --target ID`"
             };
