@@ -45,6 +45,7 @@ In the interactive view, press `i`. Imports are kept in `~/.config/8control/conf
 8control list [--source mcp] [--name github] [--json] [--reveal]
 8control targets                       # every place you can write to, with ids
 8control get NAME [--target ID]
+8control path NAME [--target ID] [--copy]   # the file it lives in, e.g. to hand to an agent
 8control set NAME [VALUE] [--target ID] [--all]   # no VALUE: typed hidden; "-": read stdin
 8control rm NAME [--target ID] [--all]
 8control mv NAME NEW_NAME [--target ID]
@@ -83,7 +84,7 @@ Changing a Keychain-backed variable (`set`, or `e` in the interactive view) upda
 
 ## Interactive keys
 
-`↑↓` move · `/` filter · `e` edit · `a` add · `d` delete · `n` rename · `i` import · `s` secure · `u` unsecure · `v` show secrets · `r` reload · `?` help · `q` quit
+`↑↓` move · `/` filter · `e` edit · `a` add · `d` delete · `n` rename · `i` import · `c` copy the file's path · `s` secure · `u` unsecure · `v` show secrets · `r` reload · `?` help · `q` quit
 
 ## Development
 

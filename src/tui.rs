@@ -11,6 +11,7 @@ use ratatui::{
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
 };
 
+use crate::clipboard;
 use crate::ctx::Ctx;
 use crate::detect;
 use crate::discover::{Inventory, discover};
@@ -60,6 +61,8 @@ struct App {
     mode: Mode,
     status: Option<(String, bool)>,
     quit: bool,
+    /// Clipboard writer; tests swap in a fake.
+    copy: fn(&str) -> Result<()>,
 }
 
 impl App {
@@ -75,6 +78,7 @@ impl App {
             mode: Mode::Normal,
             status: None,
             quit: false,
+            copy: clipboard::copy,
         };
         app.apply_filter();
         if let Some(w) = app.inv.warnings.first() {
@@ -144,6 +148,15 @@ impl App {
     }
     fn err(&mut self, e: impl std::fmt::Display) {
         self.status = Some((format!("{e:#}").replace('\n', " "), true));
+    }
+
+    /// Copy a file's absolute path, to hand to an agent or paste in a terminal.
+    fn copy_path(&mut self, file: &std::path::Path) {
+        let note = if file.exists() { "" } else { " (file not created yet)" };
+        match (self.copy)(&file.to_string_lossy()) {
+            Ok(()) => self.ok(format!("Copied {}{note}", file.display())),
+            Err(e) => self.err(e),
+        }
     }
 
     /// Build a plan and open the confirm dialog.
@@ -224,6 +237,10 @@ impl App {
                     KeyCode::Esc | KeyCode::Char('q') => return,
                     KeyCode::Down | KeyCode::Char('j') => st.select(Some((cur + 1).min(n - 1))),
                     KeyCode::Up | KeyCode::Char('k') => st.select(Some(cur.saturating_sub(1))),
+                    KeyCode::Char('c') => {
+                        let file = self.inv.targets[cur].target.file().to_path_buf();
+                        self.copy_path(&file);
+                    }
                     KeyCode::Enter => {
                         let loc = self.inv.targets[cur].clone();
                         self.mode = Mode::Input(Input {
@@ -304,6 +321,10 @@ impl App {
                     hidden,
                     purpose: Purpose::Edit(v),
                 });
+            }
+            KeyCode::Char('c') => {
+                let Some(file) = self.selected().map(|v| v.loc.target.file().to_path_buf()) else { return };
+                self.copy_path(&file);
             }
             KeyCode::Char('i') => {
                 self.mode = Mode::Input(Input {
@@ -398,7 +419,7 @@ impl App {
             Some((m, true)) => Line::from(m.clone().red()),
             Some((m, false)) => Line::from(m.clone().green()),
             None => Line::from(
-                " ↑↓ move  / filter  e edit  a add  d delete  n rename  i import  s secure  u unsecure  v reveal  r reload  ? help  q quit"
+                " ↑↓ move  / filter  e edit  a add  d delete  n rename  i import  c copy path  s secure  u unsecure  v reveal  r reload  ? help  q quit"
                     .dark_gray(),
             ),
         };
@@ -420,7 +441,7 @@ impl App {
                 let r = popup(f.area(), 90, 70);
                 f.render_widget(Clear, r);
                 let list = List::new(items)
-                    .block(Block::bordered().title(" Add a variable to… ").title_bottom(" Enter choose · Esc cancel "))
+                    .block(Block::bordered().title(" Add a variable to… ").title_bottom(" Enter choose · c copy path · Esc cancel "))
                     .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
                     .highlight_symbol("▶ ");
                 f.render_stateful_widget(list, r, st);
@@ -552,6 +573,7 @@ fn draw_help(f: &mut Frame) {
         ("d", "delete"),
         ("n", "rename"),
         ("i", "import an env file or project folder 8control missed"),
+        ("c", "copy the file's path (also in the add list), to hand to an agent"),
         ("s", "move a plaintext secret into the Keychain"),
         ("u", "move a Keychain value back to plaintext"),
         ("v", "show or hide secret values"),
@@ -590,6 +612,35 @@ mod tests {
     }
     fn typ(app: &mut App, s: &str) {
         s.chars().for_each(|c| press(app, KeyCode::Char(c)));
+    }
+
+    static COPIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn fake_copy(s: &str) -> Result<()> {
+        COPIED.lock().unwrap().push(s.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn c_copies_the_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().canonicalize().unwrap();
+        let proj = h.join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join(".env.local"), "PORT=1\n").unwrap();
+        let mut app = App::new(Ctx::new(h.clone(), proj.clone(), "/bin/8control".into()));
+        app.copy = fake_copy;
+
+        press(&mut app, KeyCode::Char('c'));
+        let want = proj.join(".env.local").display().to_string();
+        assert!(COPIED.lock().unwrap().contains(&want));
+        assert!(screen(&mut app).contains("Copied "), "status shows the copy");
+
+        // In the add list, `c` copies the highlighted place's file, even before it exists.
+        press(&mut app, KeyCode::Char('a'));
+        let first = app.inv.targets[0].target.file().display().to_string();
+        press(&mut app, KeyCode::Char('c'));
+        assert!(matches!(app.mode, Mode::Pick(_)), "stays in the list");
+        assert!(COPIED.lock().unwrap().contains(&first));
     }
 
     #[test]

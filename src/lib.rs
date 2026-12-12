@@ -2,6 +2,7 @@
 //! Codex and MCP servers read.
 
 pub mod cli;
+pub mod clipboard;
 pub mod ctx;
 pub mod detect;
 pub mod discover;

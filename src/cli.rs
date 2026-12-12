@@ -49,6 +49,15 @@ enum Cmd {
         #[arg(long, short)]
         target: Option<String>,
     },
+    /// Print the path of the file a variable (or a --target) lives in
+    Path {
+        name: Option<String>,
+        #[arg(long, short)]
+        target: Option<String>,
+        /// Also copy it to the clipboard
+        #[arg(long, short)]
+        copy: bool,
+    },
     /// Create or update a variable. Leave out VALUE to type it hidden; use - to read stdin
     Set {
         name: String,
@@ -160,6 +169,19 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::List { json, source, name, reveal } => list(&ctx, &inv, json, source, name, reveal),
         Cmd::Targets { json } => targets(&ctx, &inv, json),
         Cmd::Get { name, target } => get(&ctx, &inv, &name, target.as_deref()),
+        Cmd::Path { name, target, copy } => {
+            let file = match (&name, &target) {
+                (Some(n), t) => select(&ctx, &inv, n, t.as_deref(), false)?[0].loc.target.file().to_path_buf(),
+                (None, Some(t)) => resolve_target(&ctx, &inv, t)?.target.file().to_path_buf(),
+                (None, None) => bail!("give a variable name, --target, or both"),
+            };
+            println!("{}", file.display());
+            if copy {
+                crate::clipboard::copy(&file.to_string_lossy())?;
+                eprintln!("Copied to the clipboard.");
+            }
+            Ok(())
+        }
         Cmd::Set { name, value, w } => {
             let value = read_value(&name, value)?;
             let mut plan = Plan::default();
