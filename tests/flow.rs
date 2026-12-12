@@ -670,7 +670,7 @@ fn native_registry_write_round_trip() {
     assert_eq!(gone, None);
 }
 
-fn targets_named<'a>(inv: &'a Inventory, ids: &[&str]) -> Vec<eightcontrol::model::Location> {
+fn targets_named(inv: &Inventory, ids: &[&str]) -> Vec<eightcontrol::model::Location> {
     ids.iter()
         .map(|id| inv.targets.iter().find(|t| t.id == *id).unwrap_or_else(|| panic!("no target {id}")).clone())
         .collect()

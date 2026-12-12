@@ -47,6 +47,8 @@ enum Mode {
     Filter,
     Input(Input),
     Pick(ListState),
+    /// Choose the MCP servers a key moves into (`secure --into`).
+    Check { var: EnvVar, servers: Vec<Location>, picked: Vec<bool>, state: ListState },
     Confirm { plan: Plan, text: Vec<String>, scroll: u16 },
     Help,
 }
@@ -264,6 +266,27 @@ impl App {
                 }
                 self.mode = Mode::Pick(st);
             }
+            Mode::Check { var, servers, mut picked, mut state } => {
+                let cur = state.selected().unwrap_or(0);
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return,
+                    KeyCode::Down | KeyCode::Char('j') => state.select(Some((cur + 1).min(servers.len() - 1))),
+                    KeyCode::Up | KeyCode::Char('k') => state.select(Some(cur.saturating_sub(1))),
+                    KeyCode::Char(' ') => picked[cur] = !picked[cur],
+                    KeyCode::Enter => {
+                        let chosen: Vec<Location> =
+                            servers.iter().zip(&picked).filter(|(_, p)| **p).map(|(s, _)| s.clone()).collect();
+                        if chosen.is_empty() {
+                            self.err("Tick at least one server (Space), then press Enter.");
+                        } else {
+                            self.propose(|p, inv, ctx| ops::secure_into(p, ctx, inv, &var, &chosen));
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.mode = Mode::Check { var, servers, picked, state };
+            }
             Mode::Confirm { plan, text, scroll } => match k.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => match plan.apply(&self.ctx) {
                     Ok(b) => {
@@ -358,7 +381,18 @@ impl App {
             }
             KeyCode::Char('s') => {
                 let Some(v) = self.selected().cloned() else { return };
-                self.propose(|p, _, ctx| ops::secure(p, ctx, &v));
+                if !ops::movable(&v) {
+                    self.propose(|p, _, ctx| ops::secure(p, ctx, &v));
+                    return;
+                }
+                // It can't read the store where it is: choose the MCP servers that need it.
+                let servers: Vec<Location> = self.inv.targets.iter().filter(|t| t.source.is_mcp()).cloned().collect();
+                if servers.is_empty() {
+                    self.err(format!("{} can't read the {STORE} where it is, and there are no MCP servers to move it into.", v.loc.id));
+                    return;
+                }
+                let picked = vec![false; servers.len()];
+                self.mode = Mode::Check { var: v, servers, picked, state: ListState::default().with_selected(Some(0)) };
             }
             KeyCode::Char('u') => {
                 let Some(v) = self.selected().cloned() else { return };
@@ -454,6 +488,27 @@ impl App {
                     .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
                     .highlight_symbol("▶ ");
                 f.render_stateful_widget(list, r, st);
+            }
+            Mode::Check { var, servers, picked, state } => {
+                let items: Vec<ListItem> = servers
+                    .iter()
+                    .zip(picked.iter())
+                    .map(|(l, p)| {
+                        let mark = if *p { "[x] " } else { "[ ] " };
+                        ListItem::new(Line::from(vec![
+                            format!("{mark}{}", l.id).bold(),
+                            format!("   {}", l.target.place(&self.ctx)).dark_gray(),
+                        ]))
+                    })
+                    .collect();
+                let r = popup(f.area(), 90, 70);
+                f.render_widget(Clear, r);
+                let title = format!(" Which MCP servers need {}? It moves into the {STORE} ", var.name);
+                let list = List::new(items)
+                    .block(Block::bordered().title(title).title_bottom(" Space tick · Enter review · Esc cancel "))
+                    .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+                    .highlight_symbol("▶ ");
+                f.render_stateful_widget(list, r, state);
             }
             Mode::Confirm { text, scroll, .. } => {
                 let lines: Vec<Line> = text.iter().map(|l| diff_line(l)).collect();
@@ -583,7 +638,7 @@ fn draw_help(f: &mut Frame) {
         ("n", "rename"),
         ("i", "import an env file or project folder 8control missed"),
         ("c", "copy the file's path (also in the add list), to hand to an agent"),
-        ("s", &*format!("move a plaintext secret into the {STORE}")),
+        ("s", &*format!("secure into the {STORE} (user/settings vars: choose MCP servers)")),
         ("u", &*format!("move a {STORE} value back to plaintext")),
         ("v", "show or hide secret values"),
         ("r", "reload from disk"),
@@ -645,6 +700,47 @@ mod tests {
     fn fake_copy(s: &str) -> Result<()> {
         COPIED.lock().unwrap().push(s.to_string());
         Ok(())
+    }
+
+    #[test]
+    fn s_on_settings_var_opens_server_checklist() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(h.join(".claude")).unwrap();
+        std::fs::write(h.join(".claude/settings.json"), r#"{"env":{"OPENAI_API_KEY":"sk-proj-abcdefghijklmnop"}}"#).unwrap();
+        std::fs::write(
+            h.join(".claude.json"),
+            r#"{"mcpServers":{"blender":{"command":"uvx","args":["blender-mcp"]},"studio":{"command":"rbx-mcp"}}}"#,
+        )
+        .unwrap();
+        // Only reads the store (for a clashing value); use the throwaway service.
+        unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
+        let mut app = App::new(Ctx::new(h.clone(), h.clone(), "/bin/8control".into()));
+        app.copy = fake_copy;
+        assert_eq!(app.selected().unwrap().name, "OPENAI_API_KEY");
+
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Check { .. }), "s opens the checklist");
+        let s = screen(&mut app);
+        assert!(s.contains("[ ] mcp:blender") && s.contains("[ ] mcp:studio"), "{s}");
+
+        // Nothing ticked: Enter explains instead of reviewing.
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Check { .. }));
+        assert!(screen(&mut app).contains("Tick at least one server"));
+
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(screen(&mut app).contains("[x] mcp:studio"));
+        press(&mut app, KeyCode::Enter);
+        let Mode::Confirm { text, .. } = &app.mode else { panic!("expected the review") };
+        let text = text.join("\n");
+        assert!(text.contains("mcp:blender") && text.contains("mcp:studio"), "{text}");
+        assert!(!text.contains("sk-proj-abcdefghijklmnop"), "secret masked");
+        // Nothing is stored or written before `y`.
+        assert!(std::fs::read_to_string(h.join(".claude/settings.json")).unwrap().contains("OPENAI_API_KEY"));
+        press(&mut app, KeyCode::Esc);
     }
 
     #[test]
