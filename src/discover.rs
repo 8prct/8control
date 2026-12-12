@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ctx::Ctx;
 use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
+use crate::envreg::{self, RegScope};
 use crate::{detect, jsonfile, lines, mcp, tomlfile};
 
 #[derive(Default, Debug, Serialize)]
@@ -79,8 +80,11 @@ pub fn discover(ctx: &Ctx) -> Inventory {
         }
     }
 
+    registry(&mut inv, ctx);
+
     for f in ctx.shell_files() {
-        let always = f.file_name().is_some_and(|n| n == ".zshrc");
+        // Windows has no .zshrc by default; offer it only where it is the usual place.
+        let always = !cfg!(windows) && f.file_name().is_some_and(|n| n == ".zshrc");
         line_file(&mut inv, ctx, &f, LineStyle::Shell, None, always);
     }
     let mut seen = Vec::new();
@@ -253,6 +257,39 @@ fn codex(inv: &mut Inventory, ctx: &Ctx, file: &Path, scope: Option<&Path>) {
         }
     }
     inv.targets.push(l);
+}
+
+/// Windows user and system environment variables.
+fn registry(inv: &mut Inventory, ctx: &Ctx) {
+    if ctx.registry.is_none() {
+        return;
+    }
+    for (scope, id, source) in [
+        (RegScope::User, "user-env", Source::WinUser),
+        (RegScope::System, "system-env", Source::WinSystem),
+    ] {
+        let loc = Location {
+            id: id.into(),
+            source,
+            scope: None,
+            server: None,
+            target: Target::Registry { scope },
+        };
+        match envreg::read(&ctx.registry, scope) {
+            Ok(vals) => {
+                for (name, v) in vals {
+                    let value = if v.expand && v.data.contains('%') {
+                        Value::Expansion(v.data)
+                    } else {
+                        Value::Plain(v.data)
+                    };
+                    push(inv, &name, value, &loc);
+                }
+            }
+            Err(e) => inv.warnings.push(format!("{e:#}")),
+        }
+        inv.targets.push(loc);
+    }
 }
 
 fn text_value(s: &str) -> Value {

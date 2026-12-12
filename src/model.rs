@@ -1,7 +1,9 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+use crate::ctx::Ctx;
 use crate::detect;
+use crate::envreg::RegScope;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "kebab-case")]
@@ -20,6 +22,10 @@ pub enum Source {
     CodexShell,
     Shell,
     Dotenv,
+    /// Windows user environment variables (HKEY_CURRENT_USER\Environment)
+    WinUser,
+    /// Windows system environment variables (read-only)
+    WinSystem,
 }
 
 impl Source {
@@ -33,6 +39,8 @@ impl Source {
             Source::CodexShell => "codex-shell",
             Source::Shell => "shell",
             Source::Dotenv => "dotenv",
+            Source::WinUser => "user-env",
+            Source::WinSystem => "system-env",
         }
     }
     pub fn is_mcp(self) -> bool {
@@ -58,13 +66,30 @@ pub enum Target {
     Toml { file: PathBuf, path: Vec<String> },
     /// `NAME=value` lines.
     Lines { file: PathBuf, style: LineStyle },
+    /// Windows environment variables in the registry.
+    Registry { scope: RegScope },
 }
 
 impl Target {
-    pub fn file(&self) -> &Path {
+    /// The file this lives in; None for the registry.
+    pub fn file(&self) -> Option<&Path> {
         match self {
-            Target::Json { file, .. } | Target::Toml { file, .. } | Target::Lines { file, .. } => file,
+            Target::Json { file, .. } | Target::Toml { file, .. } | Target::Lines { file, .. } => Some(file),
+            Target::Registry { .. } => None,
         }
+    }
+
+    /// Where it lives, for display: `~/…` or the registry key.
+    pub fn place(&self, ctx: &Ctx) -> String {
+        match self {
+            Target::Registry { scope } => scope.key_name().into(),
+            other => ctx.tilde(other.file().expect("file targets have a file")),
+        }
+    }
+
+    /// A file target whose file does not exist yet.
+    pub fn is_new_file(&self) -> bool {
+        self.file().is_some_and(|f| !f.exists())
     }
 }
 

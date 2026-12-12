@@ -5,6 +5,7 @@ pub mod cli;
 pub mod ctx;
 pub mod detect;
 pub mod discover;
+pub mod envreg;
 pub mod jsonfile;
 pub mod lines;
 pub mod mcp;

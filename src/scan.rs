@@ -58,7 +58,7 @@ pub fn scan(inv: &Inventory) -> Report {
         .vars
         .iter()
         .filter(|v| v.loc.source == Source::Dotenv && v.plaintext_secret())
-        .map(|v| v.loc.target.file())
+        .filter_map(|v| v.loc.target.file())
         .collect();
     files.dedup();
     for f in files {

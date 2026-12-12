@@ -150,6 +150,7 @@ pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: O
     let verb = if existing.is_some() { "update" } else { "add" };
     plan.summary.push(format!("{verb} {name} in {}", loc.id));
     match &loc.target {
+        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
         Target::Json { file, path } => plan.edit_json(file, |root| {
             jsonfile::obj_mut(root, path, true)?.insert(name.into(), J::from(value));
             Ok(())
@@ -183,6 +184,7 @@ pub fn delete(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
     }
     let name = var.name.as_str();
     match (&var.loc.target, &var.value) {
+        (Target::Registry { .. }, _) => bail!("editing Windows variables is not supported yet"),
         (Target::Json { file, path }, Value::Keychain) => {
             let sp = server_path(path);
             plan.edit_json(file, |root| mcp::unwrap_key(jsonfile::obj_mut(root, &sp, false)?, name))?;
@@ -245,6 +247,7 @@ pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Resu
     plan.summary.push(format!("rename {} to {new} in {}", var.name, var.loc.id));
     let old = var.name.as_str();
     match &var.loc.target {
+        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
         Target::Json { file, path } => plan.edit_json(file, |root| {
             let env = jsonfile::obj_mut(root, path, false)?;
             *env = std::mem::take(env)
@@ -328,6 +331,7 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
     plan.summary.push(format!("store {} in the {STORE} (service {}, account {})", var.name, secrets::SERVICE, var.name));
     let name = var.name.as_str();
     match &var.loc.target {
+        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
         Target::Lines { file, style } => {
             plan.summary.push(format!("read it from the {STORE} in {}", var.loc.id));
             let style = *style;
@@ -364,6 +368,7 @@ pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
     plan.summary.push(format!("write {} back as plaintext in {}", var.name, var.loc.id));
     let name = var.name.as_str();
     match &var.loc.target {
+        Target::Registry { .. } => bail!("editing Windows variables is not supported yet"),
         Target::Lines { file, style } => {
             let style = *style;
             let rhs = lines::quote(&value, style);
@@ -406,7 +411,7 @@ pub fn import(plan: &mut Plan, ctx: &Ctx, inv: &Inventory, path: &Path) -> Resul
         plan.summary.push(format!("scan the project folder {shown} (.env files, .claude, .mcp.json, .codex)"));
         "extra_projects"
     } else {
-        if let Some(t) = inv.targets.iter().find(|t| t.target.file() == path) {
+        if let Some(t) = inv.targets.iter().find(|t| t.target.file() == Some(path.as_path())) {
             bail!("{shown} is already scanned, as {}", t.id);
         }
         let text = std::fs::read_to_string(&path).with_context(|| format!("could not read {shown} as text"))?;

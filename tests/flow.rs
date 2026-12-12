@@ -6,7 +6,7 @@ use eightcontrol::discover::{Inventory, discover};
 use eightcontrol::model::{EnvVar, Source, Value};
 use eightcontrol::ops::{self, Plan};
 use eightcontrol::platform::secrets;
-use eightcontrol::write;
+use eightcontrol::{envreg, write};
 use serde_json::{Value as J, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ fn home() -> Home {
         "projects": { proj.to_str().unwrap(): {"mcpServers": {"db": {"command": "db-mcp", "env": {"DB_URL": "x"}}}} }
     })).unwrap());
     put(&proj.join(".mcp.json"), r#"{"mcpServers":{"fs":{"command":"fs-mcp","env":{"ROOT":"${HOME}/x"}}}}"#);
-    put(&h.join("Library/Application Support/Claude/claude_desktop_config.json"),
+    put(&h.join(eightcontrol::platform::desktop_config_rel()),
         r#"{"mcpServers":{"notes":{"command":"/usr/local/bin/notes","args":[],"env":{"NOTES_TOKEN":"abc"}}}}"#);
     put(&h.join(".zshrc"), "# my rc\nexport PATH=\"$HOME/bin:$PATH\"\nexport OPENAI_API_KEY='sk-proj-abcdefghijkl'\nalias ll='ls -l'\n");
     put(&proj.join(".env"), "PORT=3000\nSTRIPE_KEY=sk_test_abcdefghijklmn\n");
@@ -238,18 +238,16 @@ fn settings_and_dotenv_cannot_be_secured() {
 
 /// Uses the real Keychain under service `8control-test`, and cleans up.
 #[test]
-fn secure_and_unsecure_with_keychain() {
+fn secure_and_unsecure_mcp_server() {
     if !test_store() {
         return;
     }
-    for k in ["GITHUB_TOKEN", "OPENAI_API_KEY"] {
-        secrets::delete(k).unwrap();
-    }
+    secrets::delete("GITHUB_TOKEN").unwrap();
     let h = home();
     let cj = h.ctx.claude_json();
     let original = read_json(&cj);
 
-    // MCP server: value moves to the Keychain and the command is wrapped.
+    // MCP server: value moves to the store and the command is wrapped.
     let inv = apply(&h, |p, inv| ops::secure(p, &h.ctx, find(inv, "GITHUB_TOKEN", "mcp:github")));
     let srv = &read_json(&cj)["mcpServers"]["github"];
     assert_eq!(srv["command"], "/opt/bin/8control");
@@ -260,7 +258,34 @@ fn secure_and_unsecure_with_keychain() {
     assert_eq!(v.value, Value::Keychain);
     assert_eq!(v.loc.source, Source::ClaudeMcp);
 
-    // Shell: line reads from the Keychain.
+    // exec puts the value in the child's environment (Windows: exec_runs_cmd_shims).
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_8control"))
+            .env("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test")
+            .args(["exec", "--key", "GITHUB_TOKEN", "--", "printenv", "GITHUB_TOKEN"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ghp_abcdefghijklmnopqrstuvwxyz");
+    }
+
+    // Unsecure puts it back and removes the store item.
+    apply(&h, |p, _| ops::unsecure(p, &inv, find(&inv, "GITHUB_TOKEN", "mcp:github")));
+    assert_eq!(read_json(&cj), original);
+    assert_eq!(secrets::get("GITHUB_TOKEN").unwrap(), None);
+}
+
+/// Shell lines read the Keychain through macOS's `security`.
+#[cfg(target_os = "macos")]
+#[test]
+fn secure_and_unsecure_shell_line() {
+    if !test_store() {
+        return;
+    }
+    secrets::delete("OPENAI_API_KEY").unwrap();
+    let h = home();
+
     let inv = apply(&h, |p, inv| ops::secure(p, &h.ctx, find(inv, "OPENAI_API_KEY", "shell:.zshrc")));
     let rc = fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap();
     assert!(rc.contains("export OPENAI_API_KEY=\"$(security find-generic-password -s 8control -a OPENAI_API_KEY -w 2>/dev/null)\""), "{rc}");
@@ -276,23 +301,8 @@ fn secure_and_unsecure_with_keychain() {
     assert_eq!(fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap(), rc_before);
     assert_eq!(secrets::get("OPENAI_API_KEY").unwrap().as_deref(), Some("sk-proj-rotated12345"));
 
-    // exec puts the value in the child's environment.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_8control"))
-        .env("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test")
-        .args(["exec", "--key", "GITHUB_TOKEN", "--", "/usr/bin/printenv", "GITHUB_TOKEN"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ghp_abcdefghijklmnopqrstuvwxyz");
-
-    // Unsecure puts everything back and removes the Keychain items.
-    apply(&h, |p, _| {
-        ops::unsecure(p, &inv, find(&inv, "GITHUB_TOKEN", "mcp:github"))?;
-        ops::unsecure(p, &inv, find(&inv, "OPENAI_API_KEY", "shell:.zshrc"))
-    });
-    assert_eq!(read_json(&cj), original);
+    apply(&h, |p, _| ops::unsecure(p, &inv, find(&inv, "OPENAI_API_KEY", "shell:.zshrc")));
     assert!(fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap().contains("export OPENAI_API_KEY=sk-proj-rotated12345"));
-    assert_eq!(secrets::get("GITHUB_TOKEN").unwrap(), None);
     assert_eq!(secrets::get("OPENAI_API_KEY").unwrap(), None);
 }
 
@@ -457,4 +467,59 @@ fn exec_runs_cmd_shims() {
     secrets::delete("MY_KEY").unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shim-value-123");
+}
+
+/// A fake registry file: the user's and the system's environment.
+fn fake_registry(h: &mut Home) -> PathBuf {
+    let f = h.ctx.home.join("fake-registry.json");
+    put(&f, &serde_json::to_string_pretty(&json!({
+        "user": {
+            "ROBLOX_KEY": {"data": "rbx-abcdefghijklmnopqrstuv", "expand": false},
+            "Path": {"data": "%USERPROFILE%\\bin", "expand": true},
+            "My Var": {"data": "1", "expand": false}
+        },
+        "system": {"ProgramFiles(x86)": {"data": "C:\\PF", "expand": false}}
+    })).unwrap());
+    h.ctx.registry = envreg::Backend::Fake(f.clone());
+    f
+}
+
+#[test]
+fn registry_vars_are_listed() {
+    let mut h = home();
+    // Without a registry (macOS and Linux) there are no such places.
+    let inv = discover(&h.ctx);
+    assert!(!inv.targets.iter().any(|t| t.id == "user-env" || t.id == "system-env"));
+
+    fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
+    let key = find(&inv, "ROBLOX_KEY", "user-env");
+    assert_eq!(key.loc.source, Source::WinUser);
+    assert!(key.plaintext_secret());
+    assert_eq!(find(&inv, "Path", "user-env").value, Value::Expansion("%USERPROFILE%\\bin".into()));
+    find(&inv, "My Var", "user-env");
+    assert_eq!(find(&inv, "ProgramFiles(x86)", "system-env").loc.source, Source::WinSystem);
+    let ids: Vec<&str> = inv.targets.iter().map(|t| t.id.as_str()).collect();
+    assert!(ids.contains(&"user-env") && ids.contains(&"system-env"), "{ids:?}");
+    assert_eq!(key.loc.target.file(), None);
+    assert_eq!(key.loc.target.place(&h.ctx), "HKEY_CURRENT_USER\\Environment");
+}
+
+/// The real registry, under a throwaway key (never HKCU\Environment).
+#[cfg(windows)]
+#[test]
+fn native_registry_reads_test_key() {
+    let b = envreg::Backend::Native { user_key: r"Software\8control-test\Read\Environment".into() };
+    let plain = envreg::RegValue { data: "abc".into(), expand: false };
+    let exp = envreg::RegValue { data: r"%USERPROFILE%\bin".into(), expand: true };
+    envreg::put(&b, "EIGHT_PLAIN", Some(&plain)).unwrap();
+    envreg::put(&b, "EIGHT_EXPAND", Some(&exp)).unwrap();
+    let got = envreg::read(&b, envreg::RegScope::User).unwrap();
+    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\8control-test\Read", "/f"]).output();
+    assert!(got.contains(&("EIGHT_PLAIN".into(), plain)), "{got:?}");
+    assert!(got.contains(&("EIGHT_EXPAND".into(), exp)), "{got:?}");
+    // The system environment is readable without admin rights.
+    let sys = envreg::read(&b, envreg::RegScope::System).unwrap();
+    assert!(sys.iter().any(|(n, _)| n.eq_ignore_ascii_case("Path")), "{sys:?}");
 }

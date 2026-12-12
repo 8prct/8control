@@ -150,11 +150,20 @@ impl App {
         self.status = Some((format!("{e:#}").replace('\n', " "), true));
     }
 
-    /// Copy a file's absolute path, to hand to an agent or paste in a terminal.
-    fn copy_path(&mut self, file: &std::path::Path) {
-        let note = if file.exists() { "" } else { " (file not created yet)" };
-        match (self.copy)(&file.to_string_lossy()) {
-            Ok(()) => self.ok(format!("Copied {}{note}", file.display())),
+    /// Copy where something lives, to hand to an agent or paste in a terminal:
+    /// a file's absolute path; for a Windows variable (no file) its name, or
+    /// the registry key when no variable is chosen.
+    fn copy_place(&mut self, loc: &Location, name: Option<&str>) {
+        let (text, note) = match (loc.target.file(), name) {
+            (Some(f), _) => {
+                let note = if f.exists() { "" } else { " (file not created yet)" };
+                (f.display().to_string(), note.to_string())
+            }
+            (None, Some(n)) => (n.to_string(), " (Windows user variable, no file)".into()),
+            (None, None) => (loc.target.place(&self.ctx), String::new()),
+        };
+        match (self.copy)(&text) {
+            Ok(()) => self.ok(format!("Copied {text}{note}")),
             Err(e) => self.err(e),
         }
     }
@@ -238,8 +247,8 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => st.select(Some((cur + 1).min(n - 1))),
                     KeyCode::Up | KeyCode::Char('k') => st.select(Some(cur.saturating_sub(1))),
                     KeyCode::Char('c') => {
-                        let file = self.inv.targets[cur].target.file().to_path_buf();
-                        self.copy_path(&file);
+                        let loc = self.inv.targets[cur].clone();
+                        self.copy_place(&loc, None);
                     }
                     KeyCode::Enter => {
                         let loc = self.inv.targets[cur].clone();
@@ -323,8 +332,8 @@ impl App {
                 });
             }
             KeyCode::Char('c') => {
-                let Some(file) = self.selected().map(|v| v.loc.target.file().to_path_buf()) else { return };
-                self.copy_path(&file);
+                let Some(v) = self.selected().cloned() else { return };
+                self.copy_place(&v.loc, Some(&v.name));
             }
             KeyCode::Char('i') => {
                 self.mode = Mode::Input(Input {
@@ -433,8 +442,8 @@ impl App {
                     .targets
                     .iter()
                     .map(|l| {
-                        let file = self.ctx.tilde(l.target.file());
-                        let new = if l.target.file().exists() { "" } else { "  (new file)" };
+                        let file = l.target.place(&self.ctx);
+                        let new = if l.target.is_new_file() { "  (new file)" } else { "" };
                         ListItem::new(Line::from(vec![l.id.clone().bold(), format!("   {file}{new}").dark_gray()]))
                     })
                     .collect();
@@ -508,7 +517,7 @@ impl App {
         };
         let mut lines = vec![
             Line::from(vec![v.name.clone().bold(), format!("  in {}", v.loc.id).into()]),
-            Line::from(vec!["File: ".dark_gray(), self.ctx.tilde(v.loc.target.file()).into()]),
+            Line::from(vec!["File: ".dark_gray(), v.loc.target.place(&self.ctx).into()]),
         ];
         if let Some(s) = &v.loc.server {
             lines.push(Line::from(vec!["MCP server: ".dark_gray(), s.clone().into()]));
@@ -655,7 +664,7 @@ mod tests {
 
         // In the add list, `c` copies the highlighted place's file, even before it exists.
         press(&mut app, KeyCode::Char('a'));
-        let first = app.inv.targets[0].target.file().display().to_string();
+        let first = app.inv.targets[0].target.file().unwrap().display().to_string();
         press(&mut app, KeyCode::Char('c'));
         assert!(matches!(app.mode, Mode::Pick(_)), "stays in the list");
         assert!(COPIED.lock().unwrap().contains(&first));

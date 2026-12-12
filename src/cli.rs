@@ -170,14 +170,19 @@ pub fn run(cli: Cli) -> Result<()> {
         Cmd::Targets { json } => targets(&ctx, &inv, json),
         Cmd::Get { name, target } => get(&ctx, &inv, &name, target.as_deref()),
         Cmd::Path { name, target, copy } => {
-            let file = match (&name, &target) {
-                (Some(n), t) => select(&ctx, &inv, n, t.as_deref(), false)?[0].loc.target.file().to_path_buf(),
-                (None, Some(t)) => resolve_target(&ctx, &inv, t)?.target.file().to_path_buf(),
+            let loc = match (&name, &target) {
+                (Some(n), t) => &select(&ctx, &inv, n, t.as_deref(), false)?[0].loc,
+                (None, Some(t)) => resolve_target(&ctx, &inv, t)?,
                 (None, None) => bail!("give a variable name, --target, or both"),
             };
-            println!("{}", file.display());
+            // Registry variables live in no file: the key is printed instead.
+            let text = match loc.target.file() {
+                Some(f) => f.display().to_string(),
+                None => loc.target.place(&ctx),
+            };
+            println!("{text}");
             if copy {
-                crate::platform::copy_to_clipboard(&file.to_string_lossy())?;
+                crate::platform::copy_to_clipboard(&text)?;
                 eprintln!("Copied to the clipboard.");
             }
             Ok(())
@@ -442,7 +447,7 @@ fn list(ctx: &Ctx, inv: &Inventory, json: bool, source: Option<String>, name: Op
                 name: &v.name,
                 source: v.loc.source.label(),
                 location: &v.loc.id,
-                file: ctx.tilde(v.loc.target.file()),
+                file: v.loc.target.place(ctx),
                 server: v.loc.server.as_deref(),
                 kind: match v.value {
                     Value::Plain(_) => "plain",
@@ -481,8 +486,8 @@ fn targets(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
     }
     let w = inv.targets.iter().map(|l| l.id.chars().count()).max().unwrap_or(2);
     for (i, l) in inv.targets.iter().enumerate() {
-        let exists = if l.target.file().exists() { "" } else { "  (new file)" };
-        println!("{i:>3}  {:w$}  {}{exists}", l.id, ctx.tilde(l.target.file()));
+        let new = if l.target.is_new_file() { "  (new file)" } else { "" };
+        println!("{i:>3}  {:w$}  {}{new}", l.id, l.target.place(ctx));
     }
     Ok(())
 }

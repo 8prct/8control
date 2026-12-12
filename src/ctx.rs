@@ -12,6 +12,8 @@ pub struct Ctx {
     pub exe: PathBuf,
     /// Codex's config folder: `$CODEX_HOME`, or `~/.codex`.
     pub codex_home: PathBuf,
+    /// Where Windows environment variables are read and written.
+    pub registry: crate::envreg::Backend,
 }
 
 #[derive(Deserialize, Default)]
@@ -52,7 +54,7 @@ fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 impl Ctx {
     pub fn new(home: PathBuf, cwd: PathBuf, exe: PathBuf) -> Self {
         let codex_home = home.join(".codex");
-        Self { home, cwd, exe, codex_home }
+        Self { home, cwd, exe, codex_home, registry: crate::envreg::Backend::None }
     }
 
     pub fn from_env() -> Result<Self> {
@@ -69,7 +71,12 @@ impl Ctx {
         let codex_home = std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
             .map_or_else(|| home.join(".codex"), PathBuf::from);
-        Ok(Self { home, cwd, exe, codex_home })
+        let registry = if cfg!(windows) {
+            crate::envreg::Backend::Native { user_key: "Environment".into() }
+        } else {
+            crate::envreg::Backend::None
+        };
+        Ok(Self { home, cwd, exe, codex_home, registry })
     }
 
     pub fn claude_dir(&self) -> PathBuf {
@@ -162,6 +169,9 @@ impl Ctx {
     pub fn tilde(&self, p: &Path) -> String {
         match p.strip_prefix(&self.home) {
             Ok(r) if r.as_os_str().is_empty() => "~".into(),
+            // Always `/` (Windows too), so ids such as `dotenv:.env@~/code/app`
+            // read the same on every system.
+            Ok(r) if cfg!(windows) => format!("~/{}", r.to_string_lossy().replace('\\', "/")),
             Ok(r) => format!("~/{}", r.display()),
             Err(_) => p.display().to_string(),
         }
