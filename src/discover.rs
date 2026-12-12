@@ -24,7 +24,14 @@ impl Inventory {
         self.vars.iter().filter(move |v| v.name == name)
     }
     pub fn at(&self, loc_id: &str, name: &str) -> Option<&EnvVar> {
-        self.vars.iter().find(|v| v.loc.id == loc_id && v.name == name)
+        self.vars.iter().find(|v| {
+            v.loc.id == loc_id
+                && match v.loc.target {
+                    // Windows variable names ignore case.
+                    Target::Registry { .. } => crate::envreg::same_name(&v.name, name),
+                    _ => v.name == name,
+                }
+        })
     }
 }
 

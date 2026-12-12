@@ -67,7 +67,7 @@ impl Plan {
     /// Change one Windows user variable. `f` gets the value it will have so
     /// far in this plan (or the registry's, on first touch).
     fn edit_reg(&mut self, b: &Backend, name: &str, f: impl FnOnce(Option<RegValue>) -> Option<RegValue>) -> Result<()> {
-        let idx = match self.reg_changes.iter().position(|c| c.name == name) {
+        let idx = match self.reg_changes.iter().position(|c| envreg::same_name(&c.name, name)) {
             Some(i) => i,
             None => {
                 let before = envreg::get(b, name)?;
@@ -291,6 +291,9 @@ pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Resu
     if var.value == Value::Keychain {
         bail!("{} is in the {STORE}; move it back with unsecure first, then rename it", var.name);
     }
+    if matches!(var.loc.target, Target::Registry { .. }) && envreg::same_name(&var.name, new) {
+        bail!("Windows variable names ignore case, so {} and {new} are the same variable; nothing to rename", var.name);
+    }
     if inv.at(&var.loc.id, new).is_some() {
         bail!("{new} already exists in {}", var.loc.id);
     }
@@ -391,13 +394,14 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
 /// Add `dir` to the end of the user's `Path` (Windows), unless it is there.
 /// The binary itself is copied by the caller once the plan is confirmed.
 pub fn install(plan: &mut Plan, ctx: &Ctx) -> Result<()> {
-    let dir = crate::platform::install_dir(&ctx.home);
+    let dir = ctx.install_dir.clone();
     plan.summary.push(format!("copy 8control to {}", dir.display()));
     if ctx.registry.is_none() {
         return Ok(());
     }
     let d = dir.display().to_string();
-    let same = |e: &str| e.trim_end_matches('\\').eq_ignore_ascii_case(d.trim_end_matches('\\'));
+    let norm = |e: &str| expand_vars(e).trim_end_matches(['\\', '/']).to_lowercase();
+    let same = |e: &str| norm(e) == norm(&d);
     let cur = envreg::get(&ctx.registry, "Path")?;
     if cur.as_ref().is_some_and(|v| v.data.split(';').any(same)) {
         return Ok(());
@@ -409,6 +413,34 @@ pub fn install(plan: &mut Plan, ctx: &Ctx) -> Result<()> {
         Some(v) => Some(RegValue { data: format!("{};{d}", v.data.trim_end_matches(';')), expand: v.expand }),
         None => Some(RegValue { data: d.clone(), expand: false }),
     })
+}
+
+/// `%NAME%` replaced by the variable's value, for comparing Path entries
+/// only: values are always written back as they were.
+fn expand_vars(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out += &rest[..i];
+        let after = &rest[i + 1..];
+        match after.find('%') {
+            Some(j) if j > 0 => match std::env::var(&after[..j]) {
+                Ok(v) => {
+                    out += &v;
+                    rest = &after[j + 1..];
+                }
+                Err(_) => {
+                    out.push('%');
+                    rest = after;
+                }
+            },
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
 }
 
 /// A hint when `dir` is not on `path_var` (split on `sep`).
@@ -461,12 +493,17 @@ fn wrap_into(plan: &mut Plan, ctx: &Ctx, server: &Location, name: &str) -> Resul
     ensure_installed(ctx)?;
     plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", server.id));
     let exe = ctx.exe.clone();
-    match &server.target {
+    // A plaintext copy in the server's env may differ from the value being
+    // stored (an older key); it shows in the diff, so mask it too.
+    let mut removed: Option<String> = None;
+    let res = match &server.target {
         Target::Toml { file, path } => {
             let sp = server_path(path);
             plan.edit_toml(file, |doc| {
-                if let Ok(env) = tomlfile::table_mut(doc, path, false) {
-                    env.remove(name);
+                if let Ok(env) = tomlfile::table_mut(doc, path, false)
+                    && let Some(old) = env.remove(name)
+                {
+                    removed = old.as_str().map(String::from);
                 }
                 tomlfile::with_command(tomlfile::table_mut(doc, &sp, false)?, |srv| mcp::wrap(srv, &exe, name))
             })
@@ -474,14 +511,20 @@ fn wrap_into(plan: &mut Plan, ctx: &Ctx, server: &Location, name: &str) -> Resul
         Target::Json { file, path } => {
             let sp = server_path(path);
             plan.edit_json(file, |root| {
-                if let Ok(env) = jsonfile::obj_mut(root, path, false) {
-                    env.shift_remove(name);
+                if let Ok(env) = jsonfile::obj_mut(root, path, false)
+                    && let Some(old) = env.shift_remove(name)
+                {
+                    removed = old.as_str().map(String::from);
                 }
                 mcp::wrap(jsonfile::obj_mut(root, &sp, false)?, &exe, name)
             })
         }
         _ => bail!("{} is not an MCP server", server.id),
+    };
+    if let Some(v) = removed.filter(|v| !v.is_empty()) {
+        plan.sensitive.push(v);
     }
+    res
 }
 
 /// A plaintext value in a place that cannot read from the store itself, so

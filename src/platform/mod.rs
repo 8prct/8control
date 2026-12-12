@@ -57,7 +57,9 @@ pub fn process_running(name: &str) -> bool {
     }
 }
 
-/// Where `8control install` puts the binary.
+/// Where `8control install` puts the binary, for a home folder laid out the
+/// usual way. On Windows, `Ctx::from_env` asks the system for
+/// `%LOCALAPPDATA%` instead (it can be redirected).
 pub fn install_dir(home: &std::path::Path) -> std::path::PathBuf {
     if cfg!(windows) {
         home.join(r"AppData\Local\Programs\8control")
@@ -71,12 +73,12 @@ pub const EXE_NAME: &str = if cfg!(windows) { "8control.exe" } else { "8control"
 
 /// Installed copies, in order of preference. Wrapped MCP servers point at
 /// one of these, so they keep working when a downloaded copy is moved.
-pub fn installed_candidates(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub fn installed_candidates(home: &std::path::Path, install_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     if !cfg!(windows) {
         out.push(home.join(".cargo/bin").join(EXE_NAME));
     }
-    out.push(install_dir(home).join(EXE_NAME));
+    out.push(install_dir.join(EXE_NAME));
     out
 }
 

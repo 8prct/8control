@@ -592,7 +592,7 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
 /// to the user's Path. Wrapped MCP servers then point at this stable copy.
 fn install(ctx: &Ctx, w: &WriteOpts) -> Result<()> {
     let src = std::env::current_exe().context("could not find this program's file")?;
-    let dir = crate::platform::install_dir(&ctx.home);
+    let dir = ctx.install_dir.clone();
     let dest = dir.join(crate::platform::EXE_NAME);
     let mut plan = Plan::default();
     ops::install(&mut plan, ctx)?;

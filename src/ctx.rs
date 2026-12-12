@@ -16,6 +16,10 @@ pub struct Ctx {
     pub registry: crate::envreg::Backend,
     /// `exe` is an installed copy (not a download that may move).
     pub installed: bool,
+    /// Where `8control install` puts the binary.
+    pub install_dir: PathBuf,
+    /// Claude Desktop's config file.
+    desktop_config: PathBuf,
 }
 
 #[derive(Deserialize, Default)]
@@ -56,15 +60,40 @@ fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 impl Ctx {
     pub fn new(home: PathBuf, cwd: PathBuf, exe: PathBuf) -> Self {
         let codex_home = home.join(".codex");
-        Self { home, cwd, exe, codex_home, registry: crate::envreg::Backend::None, installed: true }
+        let install_dir = crate::platform::install_dir(&home);
+        let desktop_config = home.join(crate::platform::desktop_config_rel());
+        Self {
+            home,
+            cwd,
+            exe,
+            codex_home,
+            registry: crate::envreg::Backend::None,
+            installed: true,
+            install_dir,
+            desktop_config,
+        }
     }
 
     pub fn from_env() -> Result<Self> {
         let home = dirs::home_dir().context("could not find your home directory")?;
         let cwd = std::env::current_dir()?;
+        // On Windows, ask for the real AppData folders: they can be redirected
+        // away from the home folder.
+        let (install_dir, desktop_config) = if cfg!(windows) {
+            (
+                dirs::data_local_dir()
+                    .map_or_else(|| crate::platform::install_dir(&home), |d| d.join("Programs").join("8control")),
+                dirs::config_dir().map_or_else(
+                    || home.join(crate::platform::desktop_config_rel()),
+                    |d| d.join("Claude").join("claude_desktop_config.json"),
+                ),
+            )
+        } else {
+            (crate::platform::install_dir(&home), home.join(crate::platform::desktop_config_rel()))
+        };
         // Prefer an installed copy so wrapped MCP commands keep working after
         // a download is moved or `target/` is cleaned.
-        let found = crate::platform::installed_candidates(&home).into_iter().find(|p| p.exists());
+        let found = crate::platform::installed_candidates(&home, &install_dir).into_iter().find(|p| p.exists());
         let installed = found.is_some();
         let exe = match found {
             Some(p) => p,
@@ -78,7 +107,7 @@ impl Ctx {
         } else {
             crate::envreg::Backend::None
         };
-        Ok(Self { home, cwd, exe, codex_home, registry, installed })
+        Ok(Self { home, cwd, exe, codex_home, registry, installed, install_dir, desktop_config })
     }
 
     pub fn claude_dir(&self) -> PathBuf {
@@ -88,7 +117,7 @@ impl Ctx {
         self.home.join(".claude.json")
     }
     pub fn desktop_config(&self) -> PathBuf {
-        self.home.join(crate::platform::desktop_config_rel())
+        self.desktop_config.clone()
     }
     pub fn codex_config(&self) -> PathBuf {
         self.codex_home.join("config.toml")

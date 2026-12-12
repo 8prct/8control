@@ -808,7 +808,7 @@ fn install_plan_appends_path() {
     let mut h = home();
     let f = fake_registry(&mut h);
     envreg::put(&h.ctx.registry, "Path", Some(&envreg::RegValue { data: "C:\\a;%USERPROFILE%\\b".into(), expand: true })).unwrap();
-    let dir = eightcontrol::platform::install_dir(&h.ctx.home);
+    let dir = h.ctx.install_dir.clone();
     apply(&h, |p, _| ops::install(p, &h.ctx));
     assert_eq!(
         reg_user(&f)["Path"],
@@ -835,4 +835,99 @@ fn path_hint_only_when_missing() {
     assert_eq!(ops::path_hint("/usr/bin:/home/me/.local/bin", dir, ':'), None);
     let hint = ops::path_hint("/usr/bin", dir, ':').unwrap();
     assert!(hint.contains("/home/me/.local/bin"), "{hint}");
+}
+
+/// Windows variable names ignore case: `Blender_Port` and `BLENDER_PORT` are
+/// one variable. A case-only rename is refused, and the value stays.
+#[test]
+fn registry_case_only_rename_refused() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let err = ops::rename(&mut plan, &inv, find(&inv, "ROBLOX_KEY", "user-env"), "Roblox_Key").unwrap_err();
+    assert!(err.to_string().contains("ignore"), "{err}");
+    assert!(plan.is_empty());
+    assert_eq!(reg_user(&f)["ROBLOX_KEY"]["data"], "rbx-abcdefghijklmnopqrstuv");
+}
+
+/// Renaming onto a name that exists in another case is "already exists".
+#[test]
+fn registry_rename_onto_other_case_refused() {
+    let mut h = home();
+    fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let err = ops::rename(&mut plan, &inv, find(&inv, "My Var", "user-env"), "PATH").unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err}");
+}
+
+/// Adding `api_key` when `API_KEY` exists updates that variable (keeping its
+/// name), and the preview masks the old secret.
+#[test]
+fn registry_add_in_other_case_updates_existing() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    let inv = discover(&h.ctx);
+    let existing = inv.at("user-env", "roblox_key").expect("found regardless of case");
+    let mut plan = Plan::default();
+    ops::set(&mut plan, &existing.loc, "roblox_key", "rbx-newnewnewnewnewnewnew", Some(&existing.value)).unwrap();
+    let text = plan.preview(&h.ctx);
+    assert!(!text.contains("rbx-abcdefghijklmnopqrstuv"), "{text}");
+    plan.apply(&h.ctx).unwrap();
+    let user = reg_user(&f);
+    assert_eq!(user["ROBLOX_KEY"]["data"], "rbx-newnewnewnewnewnewnew", "{user}");
+    assert!(user.get("roblox_key").is_none(), "{user}");
+}
+
+/// A different plaintext copy in the server's own env is masked too.
+#[test]
+fn secure_into_masks_server_copy() {
+    if !test_store() {
+        return;
+    }
+    secrets::delete("ANTHROPIC_API_KEY").unwrap();
+    let h = home();
+    let inv = apply(&h, |p, inv| {
+        let gh = &targets_named(inv, &["mcp:github"])[0];
+        ops::set(p, gh, "ANTHROPIC_API_KEY", "sk-ant-api03-oldrotatedvaluezzzz", None)
+    });
+    let mut plan = Plan::default();
+    let servers = targets_named(&inv, &["mcp:github"]);
+    ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "ANTHROPIC_API_KEY", "settings"), &servers).unwrap();
+    let text = plan.preview(&h.ctx);
+    assert!(!text.contains("sk-ant-api03-oldrotatedvaluezzzz"), "{text}");
+    assert!(!text.contains("sk-ant-api03-abcdefghijklmnop"), "{text}");
+}
+
+/// A Path entry written with %VARIABLES% that points at the install folder
+/// counts as already there.
+#[test]
+fn install_recognises_expanded_path_entry() {
+    let mut h = home();
+    fake_registry(&mut h);
+    let dir = h.ctx.install_dir.clone();
+    unsafe { std::env::set_var("EIGHT_TEST_INSTALL_PARENT", dir.parent().unwrap()) };
+    let entry = format!("%EIGHT_TEST_INSTALL_PARENT%{}{}", std::path::MAIN_SEPARATOR, dir.file_name().unwrap().to_string_lossy());
+    envreg::put(&h.ctx.registry, "Path", Some(&envreg::RegValue { data: format!("C:\\a;{entry}"), expand: true })).unwrap();
+    let mut plan = Plan::default();
+    ops::install(&mut plan, &h.ctx).unwrap();
+    assert!(plan.is_empty(), "{:?}", plan.reg_changes);
+}
+
+/// The real registry ignores case too.
+#[cfg(windows)]
+#[test]
+fn native_registry_names_ignore_case() {
+    let mut h = home();
+    h.ctx.registry = envreg::Backend::Native { user_key: r"Software\8control-test\Case\Environment".into() };
+    let b = h.ctx.registry.clone();
+    envreg::put(&b, "Eight_Case", Some(&envreg::RegValue { data: "old".into(), expand: false })).unwrap();
+    apply(&h, |p, inv| {
+        let v = inv.at("user-env", "EIGHT_CASE").expect("found regardless of case");
+        ops::set(p, &v.loc, "EIGHT_CASE", "new", Some(&v.value))
+    });
+    let all = envreg::read(&b, envreg::RegScope::User).unwrap();
+    let _ = std::process::Command::new("reg").args(["delete", r"HKCU\Software\8control-test\Case", "/f"]).output();
+    assert_eq!(all, vec![("Eight_Case".to_string(), envreg::RegValue { data: "new".into(), expand: false })]);
 }

@@ -71,6 +71,11 @@ fn load_fake(f: &PathBuf) -> Result<FakeFile> {
     }
 }
 
+/// Windows variable names ignore case: `Path` and `PATH` are one variable.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Every text value in a scope, sorted by name.
 pub fn read(b: &Backend, scope: RegScope) -> Result<Vec<(String, RegValue)>> {
     match b {
@@ -91,7 +96,8 @@ pub fn read(b: &Backend, scope: RegScope) -> Result<Vec<(String, RegValue)>> {
 pub fn get(b: &Backend, name: &str) -> Result<Option<RegValue>> {
     match b {
         Backend::None => Ok(None),
-        Backend::Fake(f) => Ok(load_fake(f)?.user.get(name).cloned()),
+        // Like the registry, the fake ignores the case of names.
+        Backend::Fake(f) => Ok(load_fake(f)?.user.into_iter().find(|(k, _)| same_name(k, name)).map(|(_, v)| v)),
         Backend::Native { user_key } => native::get(user_key, name),
     }
 }
@@ -102,9 +108,11 @@ pub fn put(b: &Backend, name: &str, v: Option<&RegValue>) -> Result<()> {
         Backend::None => bail!("this system has no registry"),
         Backend::Fake(f) => {
             let mut ff = load_fake(f)?;
+            // Like the registry: an existing value keeps its name's case.
+            let key = ff.user.keys().find(|k| same_name(k, name)).cloned().unwrap_or_else(|| name.into());
             match v {
-                Some(v) => ff.user.insert(name.into(), v.clone()),
-                None => ff.user.remove(name),
+                Some(v) => ff.user.insert(key, v.clone()),
+                None => ff.user.remove(&key),
             };
             std::fs::write(f, serde_json::to_string_pretty(&ff)?)?;
             Ok(())
