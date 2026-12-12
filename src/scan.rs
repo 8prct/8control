@@ -72,7 +72,7 @@ pub fn scan(inv: &Inventory) -> Report {
 /// True when git ignores the file, or the folder is not a git repository.
 fn git_ignored(file: &Path) -> bool {
     let Some(dir) = file.parent() else { return true };
-    match Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(file).status() {
+    match Command::new("git").arg("-C").arg(dir).args(["check-ignore", "-q"]).arg(file).stderr(std::process::Stdio::null()).status() {
         Ok(s) => s.code() != Some(1),
         Err(_) => true,
     }

@@ -31,6 +31,7 @@ enum Purpose {
     AddName(Location),
     AddValue(Location, String),
     Rename(EnvVar),
+    Import,
 }
 
 struct Input {
@@ -304,6 +305,14 @@ impl App {
                     purpose: Purpose::Edit(v),
                 });
             }
+            KeyCode::Char('i') => {
+                self.mode = Mode::Input(Input {
+                    title: " Import an env file or project folder (path) ".into(),
+                    buf: String::new(),
+                    hidden: false,
+                    purpose: Purpose::Import,
+                });
+            }
             KeyCode::Char('n') => {
                 let Some(v) = self.selected().cloned() else { return };
                 self.mode = Mode::Input(Input {
@@ -334,6 +343,7 @@ impl App {
         match inp.purpose {
             Purpose::Edit(v) => self.propose(|p, _, _| ops::set(p, &v.loc, &v.name, &buf, Some(&v.value))),
             Purpose::Rename(v) => self.propose(|p, inv, _| ops::rename(p, inv, &v, buf.trim())),
+            Purpose::Import => self.propose(|p, inv, ctx| ops::import(p, ctx, inv, std::path::Path::new(buf.trim()))),
             Purpose::AddValue(loc, name) => self.propose(|p, _, _| ops::set(p, &loc, &name, &buf, None)),
             Purpose::AddName(loc) => {
                 let name = buf.trim().to_string();
@@ -388,7 +398,7 @@ impl App {
             Some((m, true)) => Line::from(m.clone().red()),
             Some((m, false)) => Line::from(m.clone().green()),
             None => Line::from(
-                " ↑↓ move  / filter  e edit  a add  d delete  n rename  s secure  u unsecure  v reveal  r reload  ? help  q quit"
+                " ↑↓ move  / filter  e edit  a add  d delete  n rename  i import  s secure  u unsecure  v reveal  r reload  ? help  q quit"
                     .dark_gray(),
             ),
         };
@@ -541,6 +551,7 @@ fn draw_help(f: &mut Frame) {
         ("a", "add a variable (choose where first)"),
         ("d", "delete"),
         ("n", "rename"),
+        ("i", "import an env file or project folder 8control missed"),
         ("s", "move a plaintext secret into the Keychain"),
         ("u", "move a Keychain value back to plaintext"),
         ("v", "show or hide secret values"),

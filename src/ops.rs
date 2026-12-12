@@ -94,7 +94,7 @@ impl Plan {
         if self.files().any(|f| ctx.shell_files().iter().any(|s| s == f)) {
             notes.push("Shell files are read when a shell starts: open a new terminal (and restart Claude Code from it).");
         }
-        if self.files().any(|f| f.extension().is_some_and(|e| e == "toml")) {
+        if self.files().any(|f| f == ctx.codex_config() || f.ends_with(".codex/config.toml")) {
             notes.push("Codex reads config.toml at startup: restart it to pick up the change.");
         }
         for n in notes {
@@ -385,4 +385,65 @@ pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
     }
     release_keychain(plan, inv, var);
     Ok(())
+}
+
+/// Start scanning a file (`NAME=value` lines) or a project folder that
+/// discovery does not find on its own. Recorded in 8control's config.toml.
+pub fn import(plan: &mut Plan, ctx: &Ctx, inv: &Inventory, path: &Path) -> Result<()> {
+    let path = ctx.expand(path);
+    let path = path.canonicalize().with_context(|| format!("{} not found", path.display()))?;
+    let shown = ctx.tilde(&path);
+    let key = if path.is_dir() {
+        if path == ctx.home {
+            bail!("your home folder is already scanned");
+        }
+        if inv.targets.iter().any(|t| t.scope.as_deref() == Some(path.as_path())) {
+            bail!("{shown} is already scanned as a project");
+        }
+        plan.summary.push(format!("scan the project folder {shown} (.env files, .claude, .mcp.json, .codex)"));
+        "extra_projects"
+    } else {
+        if let Some(t) = inv.targets.iter().find(|t| t.target.file() == path) {
+            bail!("{shown} is already scanned, as {}", t.id);
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("could not read {shown} as text"))?;
+        let found = lines::parse(&text, LineStyle::Dotenv);
+        if found.is_empty() {
+            bail!("{shown} has no NAME=value lines");
+        }
+        let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
+        plan.summary.push(format!("scan {shown} ({} variable(s): {})", names.len(), names.join(", ")));
+        "extra_files"
+    };
+    plan.edit_toml(&ctx.config_file(), |doc| {
+        let item = doc.entry(key).or_insert(toml_edit::value(toml_edit::Array::new()));
+        let arr = item.as_array_mut().with_context(|| format!("`{key}` in config.toml is not a list"))?;
+        arr.push(shown.as_str());
+        Ok(())
+    })
+}
+
+/// Stop scanning a file or folder added with `import`.
+pub fn forget(plan: &mut Plan, ctx: &Ctx, path: &Path) -> Result<()> {
+    let want = ctx.expand(path);
+    let want = want.canonicalize().unwrap_or(want);
+    let same = |v: &toml_edit::Value| {
+        v.as_str().is_some_and(|s| {
+            let p = ctx.expand(Path::new(s));
+            p.canonicalize().unwrap_or(p) == want
+        })
+    };
+    plan.summary.push(format!("stop scanning {}", ctx.tilde(&want)));
+    plan.edit_toml(&ctx.config_file(), |doc| {
+        let mut found = false;
+        for key in ["extra_files", "extra_projects"] {
+            if let Some(a) = doc.get_mut(key).and_then(toml_edit::Item::as_array_mut) {
+                let n = a.len();
+                a.retain(|v| !same(v));
+                found |= a.len() != n;
+            }
+        }
+        anyhow::ensure!(found, "{} was not imported (see `8control imported`)", ctx.tilde(&want));
+        Ok(())
+    })
 }

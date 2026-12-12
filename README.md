@@ -21,13 +21,23 @@ cargo install --path .     # installs ~/.cargo/bin/8control
 | `codex:<server>@~/proj` | `<project>/.codex/config.toml`, when it exists |
 | `codex-shell` | `[shell_environment_policy] set` in Codex's `config.toml` (variables for the commands Codex runs) |
 | `shell:.zshrc` and others | `export NAME=…` in `~/.zshrc`, `.zprofile`, `.zshenv`, `.bash_profile`, `.bashrc` |
-| `dotenv:.env@~/proj` | `<project>/.env`, `.env.local` |
+| `dotenv:.env@~/proj` | `<project>/.env`, `.env.local`, and any other `.env.*` (not templates such as `.env.example`) |
+| `dotenv:~/.config/<tool>/env` | Key files CLI tools keep outside projects: `env`, `.env` or `*.env` in each `~/.config/<tool>/`, plus `~/.env` and `~/.<tool>.env` |
 
-Projects are the folders listed in `~/.claude.json`, plus the current folder. To add more, put them in `~/.config/8control/config.toml`:
+Projects are the folders listed in `~/.claude.json`, plus the current folder.
 
-```toml
-extra_projects = ["~/code/other-app"]
+### Importing what it misses
+
+If a key lives somewhere 8control does not look, import the file (any `NAME=value` file) or the project folder, and it is scanned from then on:
+
+```sh
+8control import ~/secrets/openrouter.txt
+8control import ~/code/other-app
+8control imported                      # what you have imported
+8control forget ~/secrets/openrouter.txt
 ```
+
+In the interactive view, press `i`. Imports are kept in `~/.config/8control/config.toml` (`extra_files`, `extra_projects`).
 
 ## Commands
 
@@ -73,7 +83,7 @@ Changing a Keychain-backed variable (`set`, or `e` in the interactive view) upda
 
 ## Interactive keys
 
-`↑↓` move · `/` filter · `e` edit · `a` add · `d` delete · `n` rename · `s` secure · `u` unsecure · `v` show secrets · `r` reload · `?` help · `q` quit
+`↑↓` move · `/` filter · `e` edit · `a` add · `d` delete · `n` rename · `i` import · `s` secure · `u` unsecure · `v` show secrets · `r` reload · `?` help · `q` quit
 
 ## Development
 

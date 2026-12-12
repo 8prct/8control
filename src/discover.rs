@@ -83,10 +83,18 @@ pub fn discover(ctx: &Ctx) -> Inventory {
         let always = f.file_name().is_some_and(|n| n == ".zshrc");
         line_file(&mut inv, ctx, &f, LineStyle::Shell, None, always);
     }
+    let mut seen = Vec::new();
     for p in &projects {
-        for n in [".env", ".env.local"] {
-            let always = n == ".env" && Some(p.as_path()) == cwd_project;
-            line_file(&mut inv, ctx, &p.join(n), LineStyle::Dotenv, Some(p), always);
+        for f in ctx.project_env_files(p) {
+            let always = f.file_name().is_some_and(|n| n == ".env") && Some(p.as_path()) == cwd_project;
+            line_file(&mut inv, ctx, &f, LineStyle::Dotenv, Some(p), always);
+            seen.push(f);
+        }
+    }
+    // Key files outside projects, such as ~/.config/<tool>/env.
+    for f in ctx.user_env_files() {
+        if !seen.contains(&f) && !ctx.shell_files().contains(&f) {
+            line_file(&mut inv, ctx, &f, LineStyle::Dotenv, None, false);
         }
     }
 
@@ -264,9 +272,11 @@ fn line_file(inv: &mut Inventory, ctx: &Ctx, file: &Path, style: LineStyle, scop
         return;
     }
     let fname = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (base, source) = match style {
-        LineStyle::Shell => (format!("shell:{fname}"), Source::Shell),
-        LineStyle::Dotenv => (format!("dotenv:{fname}"), Source::Dotenv),
+    let (base, source) = match (style, scope) {
+        (LineStyle::Shell, _) => (format!("shell:{fname}"), Source::Shell),
+        (LineStyle::Dotenv, Some(_)) => (format!("dotenv:{fname}"), Source::Dotenv),
+        // Outside a project the file's path is the id: dotenv:~/.config/tool/env
+        (LineStyle::Dotenv, None) => (format!("dotenv:{}", ctx.tilde(file)), Source::Dotenv),
     };
     let loc = Location {
         id: scoped(ctx, base, scope),

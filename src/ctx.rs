@@ -19,6 +19,34 @@ struct Config {
     /// Extra project folders to scan, besides the ones Claude Code knows about.
     #[serde(default)]
     extra_projects: Vec<PathBuf>,
+    /// Extra `NAME=value` files to scan, added with `8control import`.
+    #[serde(default)]
+    extra_files: Vec<PathBuf>,
+}
+
+/// Env files that are templates or encrypted, not real values.
+fn template(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["example", "sample", "template", "dist", "default", "schema", "vault"]
+        .iter()
+        .any(|w| n.contains(w))
+}
+
+fn is_small_file(p: &Path) -> bool {
+    p.metadata().is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
+}
+
+fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(&keep))
+        .map(|e| e.path())
+        .filter(|p| is_small_file(p))
+        .collect();
+    out.sort();
+    out
 }
 
 impl Ctx {
@@ -60,6 +88,62 @@ impl Ctx {
     pub fn config_dir(&self) -> PathBuf {
         self.home.join(".config/8control")
     }
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir().join("config.toml")
+    }
+    fn config(&self) -> Config {
+        std::fs::read_to_string(self.config_file())
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// `NAME=value` files outside projects: `~/.env`, `~/.<tool>.env`, and
+    /// `env`, `.env` or `*.env` in each `~/.config/<tool>/` folder (where CLI
+    /// tools keep API keys), plus files added with `8control import`.
+    pub fn user_env_files(&self) -> Vec<PathBuf> {
+        let dotted = |n: &str| n == ".env" || (n.starts_with('.') && n.ends_with(".env") && !template(n));
+        let mut out = files_in(&self.home, dotted);
+        let cfg = self.home.join(".config");
+        let mut tools: Vec<PathBuf> = std::fs::read_dir(&cfg)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && *p != self.config_dir())
+            .collect();
+        tools.sort();
+        for t in tools {
+            out.extend(files_in(&t, |n| (n == "env" || n == ".env" || n.ends_with(".env")) && !template(n)));
+        }
+        out.extend(self.config().extra_files.iter().map(|p| self.expand(p)).filter(|p| is_small_file(p)));
+        let mut seen = Vec::new();
+        out.retain(|p| {
+            let keep = !seen.contains(p);
+            seen.push(p.clone());
+            keep
+        });
+        out
+    }
+
+    /// `.env` files in a project folder: `.env`, `.env.local`, and the others
+    /// that exist (`.env.development`, `.env.production.local`, …), but not
+    /// templates such as `.env.example`.
+    pub fn project_env_files(&self, project: &Path) -> Vec<PathBuf> {
+        let mut out = vec![project.join(".env"), project.join(".env.local")];
+        for f in files_in(project, |n| n.starts_with(".env.") && !template(n)) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    /// Imported entries (files and folders) as written in the config, with `~` expanded.
+    pub fn imported(&self) -> Vec<PathBuf> {
+        let c = self.config();
+        c.extra_files.iter().chain(&c.extra_projects).map(|p| self.expand(p)).collect()
+    }
     pub fn backups_dir(&self) -> PathBuf {
         self.config_dir().join("backups")
     }
@@ -92,11 +176,7 @@ impl Ctx {
         if let Some(J::Object(ps)) = claude_json.and_then(|r| r.get("projects")) {
             out.extend(ps.keys().map(PathBuf::from));
         }
-        let cfg: Config = std::fs::read_to_string(self.config_dir().join("config.toml"))
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default();
-        out.extend(cfg.extra_projects.into_iter().map(|p| self.expand(&p)));
+        out.extend(self.config().extra_projects.into_iter().map(|p| self.expand(&p)));
         out.extend(self.cwd_project().map(Path::to_path_buf));
         let mut seen = Vec::new();
         out.retain(|p| {
@@ -109,7 +189,8 @@ impl Ctx {
         out
     }
 
-    fn expand(&self, p: &Path) -> PathBuf {
+    /// Expand a leading `~`.
+    pub fn expand(&self, p: &Path) -> PathBuf {
         match p.strip_prefix("~") {
             Ok(r) => self.home.join(r),
             Err(_) => p.to_path_buf(),

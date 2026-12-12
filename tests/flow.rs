@@ -337,3 +337,73 @@ fn codex_server_secure_and_unsecure() {
     assert!(got.contains(r#"LINEAR_API_KEY = "lin_api_abcdefghijklmnopqrstuvwxyz""#), "{got}");
     assert_eq!(keychain::get("LINEAR_API_KEY").unwrap(), None);
 }
+
+#[test]
+fn finds_key_files_outside_projects() {
+    let h = home();
+    let home = &h.ctx.home;
+    put(&home.join(".config/router/env"), "OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnopqrstuvwxyz\n");
+    put(&home.join(".config/router/.env.example"), "OPENROUTER_API_KEY=\n");
+    put(&home.join(".config/other/settings.json"), "{}");
+    put(&home.join(".tool.env"), "export TOOL_TOKEN=abc\n");
+    put(&h.proj.join(".env.production"), "API_URL=https://example.com\n");
+    put(&h.proj.join(".env.example"), "API_URL=\n");
+    let inv = discover(&h.ctx);
+    assert!(inv.warnings.is_empty(), "{:?}", inv.warnings);
+    let key = find(&inv, "OPENROUTER_API_KEY", "dotenv:~/.config/router/env");
+    assert!(key.plaintext_secret());
+    assert_eq!(key.loc.source, Source::Dotenv);
+    find(&inv, "TOOL_TOKEN", "dotenv:~/.tool.env");
+    find(&inv, "API_URL", "dotenv:.env.production@~/code/app");
+    let ids: Vec<&str> = inv.targets.iter().map(|t| t.id.as_str()).collect();
+    assert!(!ids.iter().any(|i| i.contains("example")), "{ids:?}");
+
+    // Editing one keeps the rest of the file, like any other .env file.
+    apply(&h, |p, inv| {
+        let v = find(inv, "OPENROUTER_API_KEY", "dotenv:~/.config/router/env");
+        ops::set(p, &v.loc, "OPENROUTER_API_KEY", "sk-or-v1-new", Some(&v.value))
+    });
+    assert_eq!(fs::read_to_string(home.join(".config/router/env")).unwrap(), "OPENROUTER_API_KEY=sk-or-v1-new\n");
+}
+
+#[test]
+fn import_and_forget() {
+    let h = home();
+    let home = &h.ctx.home;
+    put(&home.join("secrets/keys.txt"), "# mine\nOPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnopqrstuvwxyz\n");
+    put(&home.join("secrets/notes.txt"), "just some text\n");
+    put(&home.join("other/.env"), "OTHER=1\n");
+    let inv = discover(&h.ctx);
+    assert!(inv.at("dotenv:~/secrets/keys.txt", "OPENROUTER_API_KEY").is_none());
+
+    // A file, given with ~.
+    let mut plan = Plan::default();
+    ops::import(&mut plan, &h.ctx, &inv, Path::new("~/secrets/keys.txt")).unwrap();
+    let text = plan.preview(&h.ctx);
+    assert!(text.contains("OPENROUTER_API_KEY") && !text.contains("sk-or-v1"), "{text}");
+    plan.apply(&h.ctx).unwrap();
+    let inv = discover(&h.ctx);
+    assert!(find(&inv, "OPENROUTER_API_KEY", "dotenv:~/secrets/keys.txt").plaintext_secret());
+
+    // Twice, or a file with no variables, is refused.
+    let mut plan = Plan::default();
+    let err = ops::import(&mut plan, &h.ctx, &inv, &home.join("secrets/keys.txt")).unwrap_err();
+    assert!(err.to_string().contains("already scanned"), "{err}");
+    let err = ops::import(&mut plan, &h.ctx, &inv, &home.join("secrets/notes.txt")).unwrap_err();
+    assert!(err.to_string().contains("no NAME=value"), "{err}");
+
+    // A folder is scanned as a project.
+    let inv = apply(&h, |p, inv| ops::import(p, &h.ctx, inv, &home.join("other")));
+    find(&inv, "OTHER", "dotenv:.env@~/other");
+    let cfg = fs::read_to_string(h.ctx.config_file()).unwrap();
+    assert_eq!(cfg, "extra_files = [\"~/secrets/keys.txt\"]\nextra_projects = [\"~/other\"]\n");
+
+    let inv = apply(&h, |p, _| {
+        ops::forget(p, &h.ctx, Path::new("~/secrets/keys.txt"))?;
+        ops::forget(p, &h.ctx, &home.join("other"))
+    });
+    assert!(inv.at("dotenv:~/secrets/keys.txt", "OPENROUTER_API_KEY").is_none());
+    assert!(inv.at("dotenv:.env@~/other", "OTHER").is_none());
+    let mut plan = Plan::default();
+    assert!(ops::forget(&mut plan, &h.ctx, Path::new("~/secrets/keys.txt")).is_err());
+}

@@ -14,7 +14,7 @@ use crate::{keychain, scan, tui, write};
 #[command(
     name = "8control",
     version,
-    about = "See and manage the env vars that Claude Code, Claude Desktop and MCP servers use.\n\
+    about = "See and manage the env vars that Claude Code, Claude Desktop, Codex and MCP servers use.\n\
              Run without a command to open the interactive view."
 )]
 pub struct Cli {
@@ -28,7 +28,7 @@ enum Cmd {
     List {
         #[arg(long)]
         json: bool,
-        /// Only this source: settings, mcp, project-mcp, desktop, shell, dotenv
+        /// Only this source: settings, mcp, project-mcp, desktop, codex, codex-shell, shell, dotenv
         #[arg(long)]
         source: Option<String>,
         /// Only names containing this text
@@ -86,6 +86,20 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Scan an extra env file (NAME=value lines) or project folder from now on
+    Import {
+        path: std::path::PathBuf,
+        #[command(flatten)]
+        w: ConfirmOpts,
+    },
+    /// Stop scanning a file or folder added with import
+    Forget {
+        path: std::path::PathBuf,
+        #[command(flatten)]
+        w: ConfirmOpts,
+    },
+    /// List the files and folders added with import
+    Imported,
     /// Restore the files changed by the last write, from its backup
     Undo {
         #[arg(short = 'y', long)]
@@ -98,6 +112,16 @@ enum Cmd {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Args)]
+struct ConfirmOpts {
+    /// Apply without asking
+    #[arg(short = 'y', long)]
+    yes: bool,
+    /// Show the changes without writing them
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -114,6 +138,12 @@ struct WriteOpts {
     /// Show the changes without writing them
     #[arg(long)]
     dry_run: bool,
+}
+
+impl From<ConfirmOpts> for WriteOpts {
+    fn from(c: ConfirmOpts) -> Self {
+        WriteOpts { target: None, all: false, yes: c.yes, dry_run: c.dry_run }
+    }
 }
 
 pub fn run(cli: Cli) -> Result<()> {
@@ -181,6 +211,27 @@ pub fn run(cli: Cli) -> Result<()> {
             finish(&ctx, plan, &w)
         }
         Cmd::Scan { json } => scan_cmd(&ctx, &inv, json),
+        Cmd::Import { path, w } => {
+            let mut plan = Plan::default();
+            ops::import(&mut plan, &ctx, &inv, &path)?;
+            finish(&ctx, plan, &w.into())
+        }
+        Cmd::Forget { path, w } => {
+            let mut plan = Plan::default();
+            ops::forget(&mut plan, &ctx, &path)?;
+            finish(&ctx, plan, &w.into())
+        }
+        Cmd::Imported => {
+            let all = ctx.imported();
+            if all.is_empty() {
+                println!("Nothing imported. Add a file or folder with `8control import PATH`.");
+            }
+            for p in all {
+                let note = if p.exists() { "" } else { "  (missing)" };
+                println!("{}{note}", ctx.tilde(&p));
+            }
+            Ok(())
+        }
         Cmd::Undo { yes } => undo(&ctx, yes),
         Cmd::Exec { .. } => unreachable!(),
     }
@@ -460,7 +511,9 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
     if !r.plaintext_secrets.is_empty() {
         println!("Plaintext secrets ({}):", r.plaintext_secrets.len());
         for (n, id) in &r.plaintext_secrets {
-            let hint = if id.starts_with("dotenv:") {
+            let hint = if id.starts_with("dotenv:~") {
+                "a tool's own key file, read directly; keep it private (chmod 600)"
+            } else if id.starts_with("dotenv:") {
                 "read by the app directly; keep the file out of git"
             } else if id.starts_with("settings") {
                 "settings.json can't use the Keychain; move it to your shell, then `8control secure`"
