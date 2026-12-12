@@ -8,13 +8,7 @@ use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// Keychain service name. Items use the variable name as the account.
-pub const SERVICE: &str = "8control";
-
-/// Tests can point this at a throwaway service.
-fn service() -> String {
-    std::env::var("EIGHTCONTROL_KEYCHAIN_SERVICE").unwrap_or_else(|_| SERVICE.into())
-}
+use super::secrets::service;
 
 const NOT_FOUND: i32 = 44;
 

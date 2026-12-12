@@ -2,7 +2,6 @@
 //! and `.env` files. Edits touch only the lines they must; everything else is
 //! kept byte for byte.
 
-use crate::keychain;
 use crate::model::{LineStyle, Value};
 
 pub const BLOCK_BEGIN: &str = "# >>> 8control >>>";
@@ -62,7 +61,7 @@ fn parse_value(raw: &str, style: LineStyle) -> Value {
     match style {
         LineStyle::Shell => {
             if raw.contains("security find-generic-password")
-                && raw.contains(&format!("-s {}", keychain::SERVICE))
+                && raw.contains(&format!("-s {}", crate::platform::secrets::SERVICE))
             {
                 return Value::Keychain;
             }
@@ -193,7 +192,7 @@ pub fn quote(v: &str, style: LineStyle) -> String {
 pub fn keychain_rhs(name: &str) -> String {
     format!(
         "\"$(security find-generic-password -s {} -a {name} -w 2>/dev/null)\"",
-        keychain::SERVICE
+        crate::platform::secrets::SERVICE
     )
 }
 

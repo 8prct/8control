@@ -5,7 +5,8 @@ use eightcontrol::ctx::Ctx;
 use eightcontrol::discover::{Inventory, discover};
 use eightcontrol::model::{EnvVar, Source, Value};
 use eightcontrol::ops::{self, Plan};
-use eightcontrol::{keychain, write};
+use eightcontrol::platform::secrets;
+use eightcontrol::write;
 use serde_json::{Value as J, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -226,7 +227,7 @@ fn secure_and_unsecure_with_keychain() {
     // Only this test reads the variable, and it is set before any Keychain call.
     unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
     for k in ["GITHUB_TOKEN", "OPENAI_API_KEY"] {
-        keychain::delete(k).unwrap();
+        secrets::delete(k).unwrap();
     }
     let h = home();
     let cj = h.ctx.claude_json();
@@ -238,7 +239,7 @@ fn secure_and_unsecure_with_keychain() {
     assert_eq!(srv["command"], "/opt/bin/8control");
     assert_eq!(srv["args"], json!(["exec", "--key", "GITHUB_TOKEN", "--", "npx", "-y", "server-github"]));
     assert_eq!(srv["env"], json!({}));
-    assert_eq!(keychain::get("GITHUB_TOKEN").unwrap().as_deref(), Some("ghp_abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(secrets::get("GITHUB_TOKEN").unwrap().as_deref(), Some("ghp_abcdefghijklmnopqrstuvwxyz"));
     let v = find(&inv, "GITHUB_TOKEN", "mcp:github");
     assert_eq!(v.value, Value::Keychain);
     assert_eq!(v.loc.source, Source::ClaudeMcp);
@@ -257,7 +258,7 @@ fn secure_and_unsecure_with_keychain() {
         ops::set(p, &v.loc, "OPENAI_API_KEY", "sk-proj-rotated12345", Some(&v.value))
     });
     assert_eq!(fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap(), rc_before);
-    assert_eq!(keychain::get("OPENAI_API_KEY").unwrap().as_deref(), Some("sk-proj-rotated12345"));
+    assert_eq!(secrets::get("OPENAI_API_KEY").unwrap().as_deref(), Some("sk-proj-rotated12345"));
 
     // exec puts the value in the child's environment.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_8control"))
@@ -275,8 +276,8 @@ fn secure_and_unsecure_with_keychain() {
     });
     assert_eq!(read_json(&cj), original);
     assert!(fs::read_to_string(h.ctx.home.join(".zshrc")).unwrap().contains("export OPENAI_API_KEY=sk-proj-rotated12345"));
-    assert_eq!(keychain::get("GITHUB_TOKEN").unwrap(), None);
-    assert_eq!(keychain::get("OPENAI_API_KEY").unwrap(), None);
+    assert_eq!(secrets::get("GITHUB_TOKEN").unwrap(), None);
+    assert_eq!(secrets::get("OPENAI_API_KEY").unwrap(), None);
 }
 
 #[test]
@@ -318,7 +319,7 @@ fn codex_config_is_found_and_edited_in_place() {
 #[test]
 fn codex_server_secure_and_unsecure() {
     unsafe { std::env::set_var("EIGHTCONTROL_KEYCHAIN_SERVICE", "8control-test") };
-    keychain::delete("LINEAR_API_KEY").unwrap();
+    secrets::delete("LINEAR_API_KEY").unwrap();
     let h = home();
     let cfg = h.ctx.codex_config();
 
@@ -328,14 +329,14 @@ fn codex_server_secure_and_unsecure() {
     assert!(got.contains(r#"args = ["exec", "--key", "LINEAR_API_KEY", "--", "npx", "-y", "linear-mcp"]"#), "{got}");
     assert!(!got.contains("lin_api_"), "{got}");
     assert!(got.starts_with("# Codex settings\n") && got.contains("[projects.\"/tmp/x\"]"), "{got}");
-    assert_eq!(keychain::get("LINEAR_API_KEY").unwrap().as_deref(), Some("lin_api_abcdefghijklmnopqrstuvwxyz"));
+    assert_eq!(secrets::get("LINEAR_API_KEY").unwrap().as_deref(), Some("lin_api_abcdefghijklmnopqrstuvwxyz"));
     assert_eq!(find(&inv, "LINEAR_API_KEY", "codex:linear").value, Value::Keychain);
 
     apply(&h, |p, inv| ops::unsecure(p, inv, find(inv, "LINEAR_API_KEY", "codex:linear")));
     let got = fs::read_to_string(&cfg).unwrap();
     assert!(got.contains(r#"command = "npx""#) && got.contains(r#"args = ["-y", "linear-mcp"]"#), "{got}");
     assert!(got.contains(r#"LINEAR_API_KEY = "lin_api_abcdefghijklmnopqrstuvwxyz""#), "{got}");
-    assert_eq!(keychain::get("LINEAR_API_KEY").unwrap(), None);
+    assert_eq!(secrets::get("LINEAR_API_KEY").unwrap(), None);
 }
 
 #[test]
@@ -406,4 +407,16 @@ fn import_and_forget() {
     assert!(inv.at("dotenv:.env@~/other", "OTHER").is_none());
     let mut plan = Plan::default();
     assert!(ops::forget(&mut plan, &h.ctx, Path::new("~/secrets/keys.txt")).is_err());
+}
+
+/// The shell line 8control writes calls macOS's `security`, so other systems refuse.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn shell_secure_refused_off_macos() {
+    let h = home();
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let err = ops::secure(&mut plan, &h.ctx, find(&inv, "OPENAI_API_KEY", "shell:.zshrc")).unwrap_err();
+    assert!(err.to_string().contains("macOS only"), "{err}");
+    assert!(plan.is_empty());
 }

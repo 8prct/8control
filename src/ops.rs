@@ -9,7 +9,8 @@ use crate::ctx::Ctx;
 use crate::discover::Inventory;
 use crate::model::{EnvVar, LineStyle, Location, Source, Target, Value};
 use crate::write::{self, Change};
-use crate::{detect, jsonfile, keychain, lines, mcp, tomlfile};
+use crate::platform::secrets::{self, STORE};
+use crate::{detect, jsonfile, lines, mcp, tomlfile};
 use toml_edit::DocumentMut;
 
 #[derive(Default, Debug)]
@@ -107,21 +108,18 @@ impl Plan {
     /// removed), then files, then Keychain deletes.
     pub fn apply(&self, ctx: &Ctx) -> Result<Option<PathBuf>> {
         for (account, value) in &self.kc_set {
-            keychain::set(account, value)?;
+            secrets::set(account, value)?;
         }
         let backup = write::apply(ctx, &self.changes)?;
         for account in &self.kc_delete {
-            keychain::delete(account)?;
+            secrets::delete(account)?;
         }
         Ok(backup)
     }
 }
 
 pub fn claude_running() -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "claude"])
-        .output()
-        .is_ok_and(|o| o.status.success())
+    crate::platform::process_running("claude")
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -145,7 +143,7 @@ pub fn set(plan: &mut Plan, loc: &Location, name: &str, value: &str, existing: O
     if matches!(existing, Some(Value::Keychain)) {
         if !plan.kc_set.iter().any(|(a, _)| a == name) {
             plan.kc_set.push((name.into(), value.into()));
-            plan.summary.push(format!("update Keychain item {name} (used by every place that reads it)"));
+            plan.summary.push(format!("update {STORE} item {name} (used by every place that reads it)"));
         }
         return Ok(());
     }
@@ -230,16 +228,16 @@ fn release_keychain(plan: &mut Plan, inv: &Inventory, var: &EnvVar) {
         .count();
     if still_used == 0 {
         plan.kc_delete.push(var.name.clone());
-        plan.summary.push(format!("delete Keychain item {}", var.name));
+        plan.summary.push(format!("delete {STORE} item {}", var.name));
     } else {
-        plan.summary.push(format!("keep Keychain item {} (still used in {still_used} other place(s))", var.name));
+        plan.summary.push(format!("keep {STORE} item {} (still used in {still_used} other place(s))", var.name));
     }
 }
 
 pub fn rename(plan: &mut Plan, inv: &Inventory, var: &EnvVar, new: &str) -> Result<()> {
     check_name(new)?;
     if var.value == Value::Keychain {
-        bail!("{} is in the Keychain; move it back with unsecure first, then rename it", var.name);
+        bail!("{} is in the {STORE}; move it back with unsecure first, then rename it", var.name);
     }
     if inv.at(&var.loc.id, new).is_some() {
         bail!("{new} already exists in {}", var.loc.id);
@@ -290,16 +288,21 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
     };
     match var.loc.source {
         Source::ClaudeSettings => bail!(
-            "Claude Code's settings.json `env` only accepts literal values, so it cannot read from the Keychain.\n\
+            "Claude Code's settings.json `env` only accepts literal values, so it cannot read from the {STORE}.\n\
              Move it to your shell instead (Claude Code inherits it when started from a terminal):\n  \
              8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
              8control rm {n} --target {id}",
             n = var.name,
             id = var.loc.id
         ),
-        Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the Keychain"),
+        Source::Dotenv => bail!(".env files are read directly by apps, so they cannot read from the {STORE}"),
+        #[cfg(not(target_os = "macos"))]
+        Source::Shell => bail!(
+            "securing shell lines works on macOS only for now; on this system use `8control secure {} --into <server>` to move it into an MCP server",
+            var.name
+        ),
         Source::CodexShell => bail!(
-            "Codex's `shell_environment_policy.set` only accepts literal values, so it cannot read from the Keychain.\n\
+            "Codex's `shell_environment_policy.set` only accepts literal values, so it cannot read from the {STORE}.\n\
              Move it to your shell instead (Codex inherits it when started from a terminal):\n  \
              8control set {n} --target shell   (then)   8control secure {n} --target shell\n  \
              8control rm {n} --target {id}",
@@ -308,11 +311,11 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
         ),
         _ => {}
     }
-    if let Some(existing) = keychain::get(&var.name)?
+    if let Some(existing) = secrets::get(&var.name)?
         && existing != *value
     {
         bail!(
-            "The Keychain already has a different value for {}. Update it first (8control set {} on a Keychain-backed place) or remove the old item.",
+            "The Keychain already has a different value for {}. Update it first (8control set {} on a {STORE}-backed place) or remove the old item.",
             var.name,
             var.name
         );
@@ -322,16 +325,16 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
     if !plan.kc_set.iter().any(|(a, _)| *a == var.name) {
         plan.kc_set.push((var.name.clone(), value.clone()));
     }
-    plan.summary.push(format!("store {} in the Keychain (service {}, account {})", var.name, keychain::SERVICE, var.name));
+    plan.summary.push(format!("store {} in the {STORE} (service {}, account {})", var.name, secrets::SERVICE, var.name));
     let name = var.name.as_str();
     match &var.loc.target {
         Target::Lines { file, style } => {
-            plan.summary.push(format!("read it from the Keychain in {}", var.loc.id));
+            plan.summary.push(format!("read it from the {STORE} in {}", var.loc.id));
             let style = *style;
             plan.edit(file, |s| Ok(lines::set(s, style, name, &lines::keychain_rhs(name))))
         }
         Target::Toml { file, path } => {
-            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the Keychain", var.loc.id));
+            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", var.loc.id));
             let sp = server_path(path);
             let exe = ctx.exe.clone();
             plan.edit_toml(file, |doc| {
@@ -340,7 +343,7 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
             })
         }
         Target::Json { file, path } => {
-            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the Keychain", var.loc.id));
+            plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", var.loc.id));
             let sp = server_path(path);
             let exe = ctx.exe.clone();
             plan.edit_json(file, |root| {
@@ -354,9 +357,9 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
 /// Put a Keychain-backed value back into its location as plaintext.
 pub fn unsecure(plan: &mut Plan, inv: &Inventory, var: &EnvVar) -> Result<()> {
     if var.value != Value::Keychain {
-        bail!("{} in {} is not stored in the Keychain", var.name, var.loc.id);
+        bail!("{} in {} is not stored in the {STORE}", var.name, var.loc.id);
     }
-    let value = keychain::get(&var.name)?.with_context(|| format!("the Keychain has no item for {}", var.name))?;
+    let value = secrets::get(&var.name)?.with_context(|| format!("the {STORE} has no item for {}", var.name))?;
     plan.sensitive.push(value.clone());
     plan.summary.push(format!("write {} back as plaintext in {}", var.name, var.loc.id));
     let name = var.name.as_str();

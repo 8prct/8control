@@ -79,8 +79,7 @@ impl Ctx {
         self.home.join(".claude.json")
     }
     pub fn desktop_config(&self) -> PathBuf {
-        self.home
-            .join("Library/Application Support/Claude/claude_desktop_config.json")
+        self.home.join(crate::platform::desktop_config_rel())
     }
     pub fn codex_config(&self) -> PathBuf {
         self.codex_home.join("config.toml")

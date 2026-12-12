@@ -5,7 +5,6 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::ctx::Ctx;
@@ -81,7 +80,7 @@ pub fn apply(ctx: &Ctx, changes: &[Change]) -> Result<Option<PathBuf>> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
     let dir = ctx.backups_dir().join(stamp);
     fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    set_mode(&dir, 0o700)?;
     let mut entries = Vec::new();
     for (i, c) in changes.iter().enumerate() {
         let backup = match &c.before {
@@ -102,8 +101,33 @@ pub fn apply(ctx: &Ctx, changes: &[Change]) -> Result<Option<PathBuf>> {
     Ok(Some(dir))
 }
 
+/// Open for writing, created with `mode` on Unix. Windows has no modes; files
+/// under the user's profile are private to them already.
+fn create(p: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    o.open(p)
+}
+
+fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, mode);
+        Ok(())
+    }
+}
+
 fn write_new(p: &Path, content: &str, mode: u32) -> Result<()> {
-    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(p)?;
+    let mut f = create(p, mode)?;
     f.write_all(content.as_bytes())?;
     Ok(())
 }
@@ -118,17 +142,16 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let perms = fs::metadata(&real).ok().map(|m| m.permissions());
     let tmp = parent.join(format!(".{fname}.8control-tmp"));
     {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = create(&tmp, 0o600)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
-    let mode = match perms {
-        Some(p) => p,
+    match perms {
+        Some(p) => fs::set_permissions(&tmp, p)?,
         // New .env files hold secrets: owner only. Others get the usual mode.
-        None if fname.starts_with(".env") => fs::Permissions::from_mode(0o600),
-        None => fs::Permissions::from_mode(0o644),
-    };
-    fs::set_permissions(&tmp, mode)?;
+        None if fname.starts_with(".env") => set_mode(&tmp, 0o600)?,
+        None => set_mode(&tmp, 0o644)?,
+    }
     fs::rename(&tmp, &real).with_context(|| format!("could not write {}", real.display()))?;
     Ok(())
 }
@@ -148,7 +171,10 @@ fn latest_backup(ctx: &Ctx) -> Result<Option<PathBuf>> {
 }
 
 /// Files the next `undo` would restore (and whether each will be deleted).
-pub fn undo_preview(ctx: &Ctx) -> Result<Option<(PathBuf, Vec<(PathBuf, bool)>)>> {
+/// A backup folder, and each file in it with whether undo deletes it.
+pub type UndoPreview = (PathBuf, Vec<(PathBuf, bool)>);
+
+pub fn undo_preview(ctx: &Ctx) -> Result<Option<UndoPreview>> {
     let Some(dir) = latest_backup(ctx)? else { return Ok(None) };
     let m: Manifest = serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
     Ok(Some((dir, m.entries.into_iter().map(|e| (e.original, e.backup.is_none())).collect())))

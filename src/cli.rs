@@ -2,13 +2,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use std::io::{IsTerminal, Read, Write};
-use std::os::unix::process::CommandExt;
 
 use crate::ctx::Ctx;
 use crate::discover::{Inventory, discover};
 use crate::model::{EnvVar, Location, Value};
 use crate::ops::{self, Plan};
-use crate::{keychain, scan, tui, write};
+use crate::platform::secrets::{self, STORE};
+use crate::{scan, tui, write};
 
 #[derive(Parser)]
 #[command(
@@ -177,7 +177,7 @@ pub fn run(cli: Cli) -> Result<()> {
             };
             println!("{}", file.display());
             if copy {
-                crate::clipboard::copy(&file.to_string_lossy())?;
+                crate::platform::copy_to_clipboard(&file.to_string_lossy())?;
                 eprintln!("Copied to the clipboard.");
             }
             Ok(())
@@ -264,15 +264,24 @@ fn exec(keys: &[String], command: &[String]) -> Result<()> {
     let mut cmd = std::process::Command::new(&command[0]);
     cmd.args(&command[1..]);
     for k in keys {
-        match keychain::get(k)? {
+        match secrets::get(k)? {
             Some(v) => {
                 cmd.env(k, v);
             }
-            None => bail!("the Keychain has no item for {k}; store it with `8control set {k}`"),
+            None => bail!("the {STORE} has no item for {k}; store it with `8control set {k}`"),
         }
     }
-    let err = cmd.exec();
-    Err(err).with_context(|| format!("could not start {}", command[0]))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        Err(err).with_context(|| format!("could not start {}", command[0]))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+        bail!("exec is not supported on this system yet")
+    }
 }
 
 fn resolve_target<'a>(ctx: &Ctx, inv: &'a Inventory, spec: &str) -> Result<&'a Location> {
@@ -473,7 +482,7 @@ fn list(ctx: &Ctx, inv: &Inventory, json: bool, source: Option<String>, name: Op
     }
     let n = vars.iter().filter(|v| v.plaintext_secret()).count();
     if n > 0 {
-        println!("\n! = plaintext secret ({n}). Move one to the Keychain with `8control secure NAME`.");
+        println!("\n! = plaintext secret ({n}). Move one to the {STORE} with `8control secure NAME`.");
     }
     Ok(())
 }
@@ -504,7 +513,7 @@ fn get(ctx: &Ctx, inv: &Inventory, name: &str, target: Option<&str>) -> Result<(
     for v in &vars {
         let val = match &v.value {
             Value::Plain(s) | Value::Expansion(s) => s.clone(),
-            Value::Keychain => keychain::get(name)?.with_context(|| format!("the Keychain has no item for {name}"))?,
+            Value::Keychain => secrets::get(name)?.with_context(|| format!("the Keychain has no item for {name}"))?,
         };
         values.push((v.loc.id.as_str(), val));
     }
@@ -538,9 +547,9 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
             } else if id.starts_with("dotenv:") {
                 "read by the app directly; keep the file out of git"
             } else if id.starts_with("settings") {
-                "settings.json can't use the Keychain; move it to your shell, then `8control secure`"
+                &format!("settings.json can't use the {STORE}; move it to your shell, then `8control secure`")
             } else if id.starts_with("codex-shell") {
-                "Codex's shell_environment_policy can't use the Keychain; move it to your shell, then `8control secure`"
+                &format!("Codex's shell_environment_policy can't use the {STORE}; move it to your shell, then `8control secure`")
             } else {
                 "move it with `8control secure NAME --target ID`"
             };
@@ -580,7 +589,7 @@ fn undo(ctx: &Ctx, yes: bool) -> Result<()> {
     for (f, created) in &files {
         eprintln!("  {}{}", ctx.tilde(f), if *created { " (delete: 8control created it)" } else { "" });
     }
-    eprintln!("Keychain items are not changed by undo.");
+    eprintln!("{STORE} items are not changed by undo.");
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("not applied: pass -y to undo without a prompt");

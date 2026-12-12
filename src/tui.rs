@@ -11,7 +11,7 @@ use ratatui::{
     widgets::{Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState, Wrap},
 };
 
-use crate::clipboard;
+use crate::platform::{self, secrets::STORE};
 use crate::ctx::Ctx;
 use crate::detect;
 use crate::discover::{Inventory, discover};
@@ -78,7 +78,7 @@ impl App {
             mode: Mode::Normal,
             status: None,
             quit: false,
-            copy: clipboard::copy,
+            copy: platform::copy_to_clipboard,
         };
         app.apply_filter();
         if let Some(w) = app.inv.warnings.first() {
@@ -519,7 +519,7 @@ impl App {
         };
         lines.push(Line::from(vec!["Value: ".dark_gray(), value.into()]));
         if v.plaintext_secret() {
-            lines.push(Line::from("Looks like a secret stored as plaintext. Press s to move it to the Keychain.".yellow()));
+            lines.push(Line::from(format!("Looks like a secret stored as plaintext. Press s to move it to the {STORE}.").yellow()));
         }
         let others: Vec<&EnvVar> = self.inv.named(&v.name).filter(|o| o.loc.id != v.loc.id).collect();
         if !others.is_empty() {
@@ -574,8 +574,8 @@ fn draw_help(f: &mut Frame) {
         ("n", "rename"),
         ("i", "import an env file or project folder 8control missed"),
         ("c", "copy the file's path (also in the add list), to hand to an agent"),
-        ("s", "move a plaintext secret into the Keychain"),
-        ("u", "move a Keychain value back to plaintext"),
+        ("s", &*format!("move a plaintext secret into the {STORE}")),
+        ("u", &*format!("move a {STORE} value back to plaintext")),
         ("v", "show or hide secret values"),
         ("r", "reload from disk"),
         ("q, Esc", "quit"),
@@ -590,6 +590,24 @@ fn draw_help(f: &mut Frame) {
     let r = fixed_popup(f.area(), 76, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Keys ").title_bottom(" any key to close ")), r);
+}
+
+fn diff_line(l: &str) -> Line<'static> {
+    let s = l.to_string();
+    let style = if l.starts_with("+++") || l.starts_with("---") {
+        Style::new().bold()
+    } else if l.starts_with('+') {
+        Style::new().fg(Color::Green)
+    } else if l.starts_with('-') {
+        Style::new().fg(Color::Red)
+    } else if l.starts_with("@@") {
+        Style::new().fg(Color::Cyan)
+    } else if l.starts_with("Note:") {
+        Style::new().fg(Color::Yellow)
+    } else {
+        Style::new()
+    };
+    Line::styled(s, style)
 }
 
 #[cfg(test)]
@@ -703,22 +721,4 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
         assert!(matches!(app.mode, Mode::Normal));
     }
-}
-
-fn diff_line(l: &str) -> Line<'static> {
-    let s = l.to_string();
-    let style = if l.starts_with("+++") || l.starts_with("---") {
-        Style::new().bold()
-    } else if l.starts_with('+') {
-        Style::new().fg(Color::Green)
-    } else if l.starts_with('-') {
-        Style::new().fg(Color::Red)
-    } else if l.starts_with("@@") {
-        Style::new().fg(Color::Cyan)
-    } else if l.starts_with("Note:") {
-        Style::new().fg(Color::Yellow)
-    } else {
-        Style::new()
-    };
-    Line::styled(s, style)
 }
