@@ -371,6 +371,9 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
         ),
         _ => {}
     }
+    if matches!(var.loc.target, Target::Json { .. } | Target::Toml { .. }) {
+        ensure_installed(ctx)?;
+    }
     check_store(&var.name, value)?;
     store_value(plan, &var.name, value);
     let name = var.name.as_str();
@@ -383,6 +386,52 @@ pub fn secure(plan: &mut Plan, ctx: &Ctx, var: &EnvVar) -> Result<()> {
         }
         Target::Toml { .. } | Target::Json { .. } => wrap_into(plan, ctx, &var.loc, name),
     }
+}
+
+/// Add `dir` to the end of the user's `Path` (Windows), unless it is there.
+/// The binary itself is copied by the caller once the plan is confirmed.
+pub fn install(plan: &mut Plan, ctx: &Ctx) -> Result<()> {
+    let dir = crate::platform::install_dir(&ctx.home);
+    plan.summary.push(format!("copy 8control to {}", dir.display()));
+    if ctx.registry.is_none() {
+        return Ok(());
+    }
+    let d = dir.display().to_string();
+    let same = |e: &str| e.trim_end_matches('\\').eq_ignore_ascii_case(d.trim_end_matches('\\'));
+    let cur = envreg::get(&ctx.registry, "Path")?;
+    if cur.as_ref().is_some_and(|v| v.data.split(';').any(same)) {
+        return Ok(());
+    }
+    plan.summary.push(format!("add {d} to the end of your Path"));
+    let b = ctx.registry.clone();
+    plan.edit_reg(&b, "Path", |cur| match cur {
+        Some(v) if v.data.is_empty() => Some(RegValue { data: d.clone(), expand: v.expand }),
+        Some(v) => Some(RegValue { data: format!("{};{d}", v.data.trim_end_matches(';')), expand: v.expand }),
+        None => Some(RegValue { data: d.clone(), expand: false }),
+    })
+}
+
+/// A hint when `dir` is not on `path_var` (split on `sep`).
+pub fn path_hint(path_var: &str, dir: &Path, sep: char) -> Option<String> {
+    let d = dir.display().to_string();
+    if path_var.split(sep).any(|e| e.trim_end_matches(['/', '\\']) == d.trim_end_matches(['/', '\\'])) {
+        return None;
+    }
+    Some(format!(
+        "{d} is not on your PATH. Add this line to your shell's rc file, then open a new terminal:\n  export PATH=\"{d}:$PATH\""
+    ))
+}
+
+/// Wrapped servers run 8control by its full path: refuse to write one that
+/// points at a download that may be moved or deleted.
+fn ensure_installed(ctx: &Ctx) -> Result<()> {
+    if !ctx.installed {
+        bail!(
+            "run `8control install` first, so MCP servers keep working after you move or delete this copy ({})",
+            ctx.exe.display()
+        );
+    }
+    Ok(())
 }
 
 /// Refuse when the store already holds a different value under this name.
@@ -409,6 +458,7 @@ fn store_value(plan: &mut Plan, name: &str, value: &str) {
 /// Start an MCP server through `8control exec` so it gets `name` from the
 /// store, and drop any plaintext copy from its `env`.
 fn wrap_into(plan: &mut Plan, ctx: &Ctx, server: &Location, name: &str) -> Result<()> {
+    ensure_installed(ctx)?;
     plan.summary.push(format!("start {} through `8control exec` so it gets {name} from the {STORE}", server.id));
     let exe = ctx.exe.clone();
     match &server.target {
@@ -463,6 +513,7 @@ pub fn secure_into(plan: &mut Plan, ctx: &Ctx, inv: &Inventory, var: &EnvVar, se
     if let Some(s) = servers.iter().find(|s| !s.source.is_mcp()) {
         bail!("{} is not an MCP server", s.id);
     }
+    ensure_installed(ctx)?;
     check_store(&var.name, value)?;
     store_value(plan, &var.name, value);
     for s in servers {

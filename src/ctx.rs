@@ -14,6 +14,8 @@ pub struct Ctx {
     pub codex_home: PathBuf,
     /// Where Windows environment variables are read and written.
     pub registry: crate::envreg::Backend,
+    /// `exe` is an installed copy (not a download that may move).
+    pub installed: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -54,19 +56,19 @@ fn files_in(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
 impl Ctx {
     pub fn new(home: PathBuf, cwd: PathBuf, exe: PathBuf) -> Self {
         let codex_home = home.join(".codex");
-        Self { home, cwd, exe, codex_home, registry: crate::envreg::Backend::None }
+        Self { home, cwd, exe, codex_home, registry: crate::envreg::Backend::None, installed: true }
     }
 
     pub fn from_env() -> Result<Self> {
         let home = dirs::home_dir().context("could not find your home directory")?;
         let cwd = std::env::current_dir()?;
-        // Prefer the installed binary so wrapped MCP commands keep working after
-        // `target/` is cleaned.
-        let installed = home.join(".cargo/bin/8control");
-        let exe = if installed.exists() {
-            installed
-        } else {
-            std::env::current_exe()?
+        // Prefer an installed copy so wrapped MCP commands keep working after
+        // a download is moved or `target/` is cleaned.
+        let found = crate::platform::installed_candidates(&home).into_iter().find(|p| p.exists());
+        let installed = found.is_some();
+        let exe = match found {
+            Some(p) => p,
+            None => std::env::current_exe()?,
         };
         let codex_home = std::env::var_os("CODEX_HOME")
             .filter(|v| !v.is_empty())
@@ -76,7 +78,7 @@ impl Ctx {
         } else {
             crate::envreg::Backend::None
         };
-        Ok(Self { home, cwd, exe, codex_home, registry })
+        Ok(Self { home, cwd, exe, codex_home, registry, installed })
     }
 
     pub fn claude_dir(&self) -> PathBuf {

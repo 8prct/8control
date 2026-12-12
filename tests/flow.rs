@@ -788,3 +788,51 @@ fn secure_into_refusals() {
     assert!(err.to_string().contains("different value"), "{err}");
     assert!(plan.is_empty());
 }
+
+#[test]
+fn wrap_refused_when_not_installed() {
+    let mut h = home();
+    h.ctx.installed = false;
+    let inv = discover(&h.ctx);
+    let mut plan = Plan::default();
+    let err = ops::secure(&mut plan, &h.ctx, find(&inv, "GITHUB_TOKEN", "mcp:github")).unwrap_err();
+    assert!(err.to_string().contains("8control install"), "{err}");
+    let servers = targets_named(&inv, &["mcp:github"]);
+    let err = ops::secure_into(&mut plan, &h.ctx, &inv, find(&inv, "ANTHROPIC_API_KEY", "settings"), &servers).unwrap_err();
+    assert!(err.to_string().contains("8control install"), "{err}");
+    assert!(plan.is_empty());
+}
+
+#[test]
+fn install_plan_appends_path() {
+    let mut h = home();
+    let f = fake_registry(&mut h);
+    envreg::put(&h.ctx.registry, "Path", Some(&envreg::RegValue { data: "C:\\a;%USERPROFILE%\\b".into(), expand: true })).unwrap();
+    let dir = eightcontrol::platform::install_dir(&h.ctx.home);
+    apply(&h, |p, _| ops::install(p, &h.ctx));
+    assert_eq!(
+        reg_user(&f)["Path"],
+        json!({"data": format!("C:\\a;%USERPROFILE%\\b;{}", dir.display()), "expand": true})
+    );
+    // Already there: nothing to change.
+    let mut plan = Plan::default();
+    ops::install(&mut plan, &h.ctx).unwrap();
+    assert!(plan.is_empty());
+}
+
+#[test]
+fn install_plan_without_registry_changes_nothing() {
+    let h = home();
+    let mut plan = Plan::default();
+    ops::install(&mut plan, &h.ctx).unwrap();
+    assert!(plan.is_empty());
+    assert!(plan.summary.iter().any(|s| s.contains("copy 8control to")), "{:?}", plan.summary);
+}
+
+#[test]
+fn path_hint_only_when_missing() {
+    let dir = Path::new("/home/me/.local/bin");
+    assert_eq!(ops::path_hint("/usr/bin:/home/me/.local/bin", dir, ':'), None);
+    let hint = ops::path_hint("/usr/bin", dir, ':').unwrap();
+    assert!(hint.contains("/home/me/.local/bin"), "{hint}");
+}

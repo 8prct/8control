@@ -57,6 +57,29 @@ pub fn process_running(name: &str) -> bool {
     }
 }
 
+/// Where `8control install` puts the binary.
+pub fn install_dir(home: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        home.join(r"AppData\Local\Programs\8control")
+    } else {
+        home.join(".local/bin")
+    }
+}
+
+/// The binary's file name on this system.
+pub const EXE_NAME: &str = if cfg!(windows) { "8control.exe" } else { "8control" };
+
+/// Installed copies, in order of preference. Wrapped MCP servers point at
+/// one of these, so they keep working when a downloaded copy is moved.
+pub fn installed_candidates(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if !cfg!(windows) {
+        out.push(home.join(".cargo/bin").join(EXE_NAME));
+    }
+    out.push(install_dir(home).join(EXE_NAME));
+    out
+}
+
 /// Claude Desktop's config file, relative to the home folder.
 pub fn desktop_config_rel() -> &'static str {
     if cfg!(target_os = "macos") {

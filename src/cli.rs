@@ -113,6 +113,11 @@ enum Cmd {
     },
     /// List the files and folders added with import
     Imported,
+    /// Copy this 8control to a stable place and put it on your PATH
+    Install {
+        #[command(flatten)]
+        w: ConfirmOpts,
+    },
     /// Restore the files changed by the last write, from its backup
     Undo {
         #[arg(short = 'y', long)]
@@ -271,6 +276,7 @@ pub fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Install { w } => install(&ctx, &w.into()),
         Cmd::Undo { yes } => undo(&ctx, yes),
         Cmd::Exec { .. } => unreachable!(),
     }
@@ -578,6 +584,68 @@ fn scan_cmd(ctx: &Ctx, inv: &Inventory, json: bool) -> Result<()> {
         for f in &r.unignored_env_files {
             println!("  {}", ctx.tilde(f));
         }
+    }
+    Ok(())
+}
+
+/// Copy the running binary to the install folder and (Windows) add the folder
+/// to the user's Path. Wrapped MCP servers then point at this stable copy.
+fn install(ctx: &Ctx, w: &WriteOpts) -> Result<()> {
+    let src = std::env::current_exe().context("could not find this program's file")?;
+    let dir = crate::platform::install_dir(&ctx.home);
+    let dest = dir.join(crate::platform::EXE_NAME);
+    let mut plan = Plan::default();
+    ops::install(&mut plan, ctx)?;
+    eprintln!("{}\n", colorize(&plan.preview(ctx)));
+    if w.dry_run {
+        eprintln!("Dry run: nothing was written.");
+        return Ok(());
+    }
+    if !w.yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("not installed: pass -y to install without a prompt");
+        }
+        if !confirm("Install?")? {
+            eprintln!("Cancelled.");
+            return Ok(());
+        }
+    }
+    let same = src.canonicalize().ok().zip(dest.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if !same {
+        std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
+        if cfg!(windows) && dest.exists() {
+            // A running .exe can't be overwritten, but it can be renamed aside.
+            let old = dir.join("8control.old.exe");
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&dest, &old).with_context(|| format!("could not move the old {} aside", dest.display()))?;
+        }
+        // Copy next to the target, then rename, so a half-written binary never sits at `dest`.
+        let tmp = dir.join(format!(".{}.new", crate::platform::EXE_NAME));
+        std::fs::copy(&src, &tmp).with_context(|| format!("could not copy to {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&tmp, &dest).with_context(|| format!("could not write {}", dest.display()))?;
+    }
+    if !plan.is_empty()
+        && let Some(b) = plan.apply(ctx)?
+    {
+        eprintln!("Backup in {} (undo with `8control undo`).", ctx.tilde(&b));
+    }
+    eprintln!("Installed {}.", dest.display());
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let pathext = std::env::var("PATHEXT").unwrap_or_default();
+    if let Some(first) = crate::platform::exec::resolve_command("8control", &path_var, &pathext, |p| p.is_file())
+        && first.canonicalize().ok() != dest.canonicalize().ok()
+    {
+        eprintln!("Note: another 8control comes first on your PATH: {}", first.display());
+    }
+    if cfg!(windows) {
+        eprintln!("Open a new terminal, then run `8control`.");
+    } else if let Some(hint) = ops::path_hint(&path_var, &dir, ':') {
+        eprintln!("{hint}");
     }
     Ok(())
 }

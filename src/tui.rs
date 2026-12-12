@@ -733,6 +733,11 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         press(&mut app, KeyCode::Char(' '));
         assert!(screen(&mut app).contains("[x] mcp:studio"));
+        // Without a secret store (Linux CI has no Secret Service) the review
+        // can't check for a clashing value; the checklist part is covered.
+        if crate::platform::secrets::get("OPENAI_API_KEY").is_err() {
+            return;
+        }
         press(&mut app, KeyCode::Enter);
         let Mode::Confirm { text, .. } = &app.mode else { panic!("expected the review") };
         let text = text.join("\n");
